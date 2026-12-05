@@ -481,7 +481,12 @@ def _run(
     t0 = time.monotonic()
     argv = ["sh", "-c", cmd]
     if hide is not None:
-        argv = _jail(argv, co, cwd, hide, writable or [])
+        # the output folder the command is given (BH_OUT) is the runner's contract, so the jail mounts it writable
+        # wherever it is exported, as a test runner's own output path is (Bazel XML_OUTPUT_FILE); only that folder
+        given = [Path(env["BH_OUT"])] if env.get("BH_OUT") else []
+        for d in given:
+            d.mkdir(parents=True, exist_ok=True)
+        argv = _jail(argv, co, cwd, hide, [*(writable or []), *given])
     try:
         p = subprocess.run(
             argv,
