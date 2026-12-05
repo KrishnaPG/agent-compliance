@@ -1572,7 +1572,7 @@ def _test_cmd(co: Path, junit: Path, env: dict[str, str]) -> str:
     test = facts.get("test", {}).get("value", "pytest")
     env.update(bhinfer.junit_env(facts.get("language", {}).get("value"), junit))
     if test == "pytest" or (test == "just test" and not shutil.which("just")):
-        return f"{shlex.quote(sys.executable)} -m pytest -q {flags}"
+        return f"{bhinfer.pytest_run(facts)} -q {flags}"
     if test == "just test":
         lines = _run("just --dry-run test 2>&1 >/dev/null", co, co, env, 30)["tail"].splitlines()
         line = lines[-1].strip() if lines else ""
@@ -1630,9 +1630,10 @@ def run_alone(cfg: Config, ref: str, cases: list[tuple[str, str]]) -> dict[tuple
         env = dict(_project_environ())
         if prepare(cfg, co, env, {"item": "", "out": co, "workdir": co, "root": co, "ref": sha, **cfg.slot(0)})[1]:
             return dict.fromkeys(cases, "not_alone")  # no install, no run: nothing is shown
-        test = bhinfer.infer(co).get("test", {}).get("value", "pytest")
+        facts = bhinfer.infer(co)
+        test = facts.get("test", {}).get("value", "pytest")
         if test == "pytest" or (test == "just test" and not shutil.which("just")):
-            lines = [f"{shlex.quote(sys.executable)} -m pytest -q"]
+            lines = [f"{bhinfer.pytest_run(facts)} -q"]
         elif test == "just test":
             said = _run("just --dry-run test 2>&1 >/dev/null", co, co, env, 30)["tail"].splitlines()
             lines = [x.strip() for x in said if "pytest" in x]

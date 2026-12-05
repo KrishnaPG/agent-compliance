@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -165,10 +167,13 @@ def junit_env(language: str | None, junit: Path) -> dict[str, str]:
 
 
 def pytest_run(facts: dict[str, dict[str, Any]]) -> str:
-    """How the project's own pytest is started, the one place that says it: through ``uv run`` in a
-    project whose install comes from ``uv.lock`` (uv's project environment, its ``.venv``), else the
-    ``python`` on PATH."""
-    return "uv run pytest" if facts.get("install", {}).get("source", "").find("uv.lock") >= 0 else "python -m pytest"
+    """How the project's pytest is started, the one place that says it (the test entry, a test run
+    alone and the canary all use it): through ``uv run`` in a project whose install comes from
+    ``uv.lock`` (uv's project environment, its ``.venv``), else the harness's own interpreter, which
+    carries pytest (batteries included), never whatever ``python`` a host has on PATH."""
+    if facts.get("install", {}).get("source", "").find("uv.lock") >= 0:
+        return "uv run pytest"
+    return f"{shlex.quote(sys.executable)} -m pytest"
 
 
 def test_run(facts: dict[str, dict[str, Any]]) -> str | None:
