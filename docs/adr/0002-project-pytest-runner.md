@@ -48,3 +48,36 @@ Question: for a project, which pytest does the measurer start for the test entry
   - Producer: the project's `uv.lock`, else the plugin's one pin. Carrier: the checkout's `.venv` or `.bh-pytest` (made open by `prepare`). Reader: the jail's shell.
   - Retry: `prepare` is idempotent (`uv venv` over an existing one is replaced; install is pinned). Crash mid-`prepare`: the measurement stops with `prepare`'s error (`bhcore.py:1545`), nothing sealed runs. Delete: the checkout is thrown away after each measurement, so the next one recreates it; no state outside the checkout.
 
+## Decision Outcome
+
+Judge (`bh decide`, job key `9a0e2fcb24ec93b3`; round 1 before O5 was added: `7a918536c3ded936`): **no option qualifies**; the result names **O1** only as the rule's fallback, not as a working end state (#18 and #19 stay open under it). Status stays `proposed`: every option fails QBC-16 or G6 for a Python project that declares no uv-locked pytest, so what the plugin promises such a project (run it with a plugin-supplied pytest as a stated limit, or require the project to declare its test environment) is the owner's scope decision.
+
+| Option | Verdicts |
+|---|---|
+| O1 | QBC-16 fail, G2 fail, R4 fail, G6 fail, P9 unknown, NO-20 fail, LC-25 pass |
+| O2 | QBC-16 fail, G2 fail, R4 fail, G6 fail, P9 unknown, NO-20 pass, LC-25 unknown, NO-05 pass, NO-15 unknown, PF-09 pass, LC-26 pass |
+| O3 | QBC-16 fail, G2 fail, R4 unknown, G6 unknown, P9 unknown, NO-20 fail, LC-25 unknown, NO-05 pass, NO-15 pass |
+| O4 | QBC-16 unknown, G2 unknown, R4 fail, G6 fail, P9 unknown, NO-20 pass, LC-25 pass, NO-15 pass |
+| O5 | QBC-16 fail, G2 fail, R4 unknown, G6 fail, P9 unknown, NO-20 pass, LC-25 unknown, NO-05 pass, NO-15 unknown, NO-30 unknown, PF-09 pass, LC-26 pass, CF-01 pass |
+
+**Objections (acceptance targets of whichever option is adopted):**
+
+1. No option is free of a fail, so O1 (keep main's design) is named only by the job's rule. It is not a fix: #18 and #19 stay open -> amend O5 as below and judge it again.
+2. "Current design" means main (record line 11). This worktree already routes the calls through pytest_run with a sys.executable fallback and a false docstring (harness/lib/bhinfer.py:169-176; bin/bh:4 has no pytest) -> keeping O1 must not be read as approving that branch.
+3. O5 rule 2 breaks poetry, requirements.txt or env_setup projects that have their own pytest and dependencies: they run in .bh-pytest and fail on imports (record line 47; bhinfer.py:29, bhcore.py:1540-1541) -> use the pinned fallback for the project's tests only where the project declares no environment at all. O2 and O3 share this fault.
+4. O5 with a `just test` or `make test` entry: the recipe runs one pytest and the canary another (bhcore.py:1576-1582, 1403), so driver R4 'same pytest' is not met -> state this limit in the record, or run the canary through the same environment the recipe uses.
+5. O5 rule 1: a package listed in uv.lock may be only in an extra or a non-default group, so it is not installed and `uv run pytest` can fall back to a host pytest on PATH -> run `uv run --frozen python -m pytest`, which cannot fall back and needs no lockfile parsing.
+6. O5 rule 2 says 'any other project', which includes node projects: each prepare would create a Python environment and need the network (record line 47; bhinfer.py:32-35) -> limit it to language python.
+7. O5 `uv pip install` names no link mode. The harness requires copy so a sealed test cannot rewrite the host cache through a hardlink (bhinfer.py:39-46) -> pass --link-mode=copy.
+8. O5 `<checkout>/.bh-pytest/bin/python` is not available to pytest_run(facts): test_run is built at config load with no checkout (bhcore.py:278), and the canary's cwd is tests/ (bhcore.py:1401, 2080), so a relative path breaks -> use an absolute path through the {workdir} template (bhcore.py:91) or an env variable set by prepare.
+9. O5 adds a prepare step for non-uv projects. If it is recorded as an env_setup run, test_one_prepare.py:30 (runs[:2] == ['env_setup','test']) changes for its non-uv toy -> decide how the step is recorded without editing that assertion.
+10. O2 as written cannot work sealed: the jail sets XDG_CACHE_HOME=/tmp/.cache over a tmpfs /tmp (bhcore.py:460-461), so `uv run --with` does not see the cache prepare filled unless UV_CACHE_DIR is set -> do not choose O2 without carrying the cache across the seal.
+11. O2 and O5 pin only pytest itself. Its dependencies (pluggy, iniconfig, packaging and others) resolve unpinned at install time (LC-25) -> install from a hashed or locked requirement set derived from the one source.
+12. O4 leaves no canary in a project that declares no pytest, against R4 'every measured run' and G6 (record lines 41-42). Its `uv run pytest` can also reach a host pytest when the project has none.
+13. The record's claim that `uv venv` replaces an existing environment was not verified; newer uv versions may require --clear -> check it where measure_item reuses a workdir (bhcore.py:597).
+
+**Falsifying calls:**
+
+- O1 (keep current): on main, run `env PATH=<dir with sh, git, uv, bwrap and a python without pytest>:/usr/bin:/bin bin/bh-measure --config <stdlib-only non-uv python project>/.brick-harness/config.json`. If junit.xml holds a failed test_bh_canary and no 'No module named pytest' appears, the claim that O1 is broken is false. The expected result is 'No module named pytest' with no canary case.
+- O5 rule 1, before re-judging: in a uv project with pytest only in an optional extra, after `uv sync --locked`, run `PATH=<dir with a foreign pytest>:$PATH uv run --frozen pytest --version`. If the foreign pytest answers, rule 1 as written falls through to the host.
+- O5 rule 2, before re-judging: in a requirements.txt project whose env_setup installs requests and pytest into .venv, with a test that imports requests, run the O5 sealed command `<checkout>/.bh-pytest/bin/python -m pytest -q`. A pass would disprove the QBC-16 fail; ModuleNotFoundError confirms it.
