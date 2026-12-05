@@ -164,6 +164,13 @@ def junit_env(language: str | None, junit: Path) -> dict[str, str]:
     return {}
 
 
+def pytest_run(facts: dict[str, dict[str, Any]]) -> str:
+    """How the project's own pytest is started, the one place that says it: through ``uv run`` in a
+    project whose install comes from ``uv.lock`` (uv's project environment, its ``.venv``), else the
+    ``python`` on PATH."""
+    return "uv run pytest" if facts.get("install", {}).get("source", "").find("uv.lock") >= 0 else "python -m pytest"
+
+
 def test_run(facts: dict[str, dict[str, Any]]) -> str | None:
     """The inferred test entry as a command writing JUnit XML to ``{out}/junit.xml`` (the
     config's ``commands.test.run`` form): pytest gets ``--junitxml``, node's test runner its
@@ -173,12 +180,7 @@ def test_run(facts: dict[str, dict[str, Any]]) -> str | None:
     if test is None:
         return None
     if test == "pytest":
-        run = (
-            "uv run pytest"
-            if facts.get("install", {}).get("source", "").find("uv.lock") >= 0
-            else "python -m pytest"
-        )
-        return f"{run} -q --junitxml {{out}}/junit.xml"
+        return f"{pytest_run(facts)} -q --junitxml {{out}}/junit.xml"
     if facts.get("language", {}).get("value") == "node":
         return f"NODE_OPTIONS='--test-reporter=junit --test-reporter-destination={{out}}/junit.xml' {test}"
     return f"PYTEST_ADDOPTS=--junitxml={{out}}/junit.xml {test}"

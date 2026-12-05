@@ -1400,7 +1400,7 @@ def _canary_into(co: Path, junit: Path, pytest_flags: str) -> tuple[str, Path]:
         return f"node --test {reporter} {canary.name}", dest
     dest = co / "tests" if (co / "tests").is_dir() else co
     shutil.copy2(CANARY, dest / CANARY.name)
-    return f"python -m pytest -q {CANARY.name} {pytest_flags}", dest  # the project's own pytest
+    return f"{bhinfer.pytest_run(bhinfer.infer(co))} -q {CANARY.name} {pytest_flags}", dest  # the project's own pytest
 
 
 def _hook_facts(top: Path) -> list[dict[str, Any]]:
