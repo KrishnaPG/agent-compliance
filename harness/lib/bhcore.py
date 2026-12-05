@@ -451,13 +451,15 @@ def _jail(
     bubblewrap: read-only ``/``, no network, a tmpfs over ``/tmp`` and over each ``hide`` dir
     (the orchestrator's state and the builder clones), only ``co`` and ``writable`` writable,
     and the whole jail dies with its parent (no process-group handling of our own). A
-    toolchain's cache (uv, mise, pip: XDG Base Directory spec ``XDG_CACHE_HOME``) and temp
-    files (POSIX ``TMPDIR``) go to the jail's own ``/tmp``, thrown away with it; what the
-    tools need was installed into ``co`` before the seal (``prepare``).
+    toolchain's cache (uv, mise, pip: XDG Base Directory spec ``XDG_CACHE_HOME``), its runtime
+    files (``XDG_RUNTIME_DIR``, the spec's user-only 0700 directory: ``just`` writes its scripts
+    there) and temp files (POSIX ``TMPDIR``) go to the jail's own ``/tmp``, thrown away with it;
+    what the tools need was installed into ``co`` before the seal (``prepare``).
     """
     seal = ["bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--new-session"]
     seal += ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     seal += ["--setenv", "XDG_CACHE_HOME", "/tmp/.cache", "--setenv", "TMPDIR", "/tmp"]
+    seal += ["--perms", "0700", "--dir", "/tmp/.run", "--setenv", "XDG_RUNTIME_DIR", "/tmp/.run"]
     seal += ["--setenv", "UV_OFFLINE", "1"]  # no network in the jail: uv says so instead of retrying
     for d in hide:
         seal += ["--tmpfs", str(d)] if d.is_dir() else []
