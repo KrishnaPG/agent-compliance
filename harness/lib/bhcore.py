@@ -1403,7 +1403,9 @@ def _canary_into(co: Path, junit: Path, pytest_flags: str) -> tuple[str, Path]:
         return f"node --test {reporter} {canary.name}", dest
     dest = co / "tests" if (co / "tests").is_dir() else co
     shutil.copy2(CANARY, dest / CANARY.name)
-    return f"python -m pytest -q {CANARY.name} {pytest_flags}", dest  # the project's own pytest
+    # the canary is the measurer's own check, so the measurer's own pinned pytest runs it (bin/bh, bin/bh-measure),
+    # never whatever `python` the host's PATH has
+    return f"{shlex.quote(sys.executable)} -m pytest -q {CANARY.name} {pytest_flags}", dest
 
 
 def _hook_facts(top: Path) -> list[dict[str, Any]]:
@@ -2026,6 +2028,7 @@ def measure_ref(
     checks_missed: list[str] = []
     no_failing: list[tuple[str, dict[str, Any], int]] = []  # missed checks with no failing test
     canary_cases: list[Any] = []
+    canary_read = False
     reports = JUnitXml()  # one JUnit XML for the whole measurement, the reports of every check
     with clean_checkout(top, sha, clone) as co:
         overlay_plan(cfg, top, co, base)
@@ -2082,7 +2085,7 @@ def measure_ref(
             r = _run(cmd, co, where, env, timeout, seal)
             try:
                 xml = read_junit(junit)
-                canary_cases = _cases(xml)
+                canary_cases, canary_read = _cases(xml), True
                 reports += _named(xml, "canary")  # one of the measurer's checks: its own suite in the one report
             except HarnessError as e:
                 errors.append(f"{e}; the canary run said: {r['tail'][-300:]}")
@@ -2121,7 +2124,8 @@ def measure_ref(
                     _teach("target", f"{t['metric']} is {v}, not {t['op']} {t['value']}", "make the metric meet its target", "run the bench before finishing"),
                 )
     real = cases
-    if not self_check and not any(
+    # a canary that did not run is an error of the run (above), not tampering: only a canary that ran and passed is
+    if not self_check and canary_read and not any(
         type(x).__name__ in ("Failure", "Error") for c in canary_cases for x in c.result
     ):
         tampered = True

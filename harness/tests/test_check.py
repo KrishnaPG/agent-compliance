@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ PACKET = {
     "id": "item",
     "acceptance": [{"id": "item-AC1"}],
     "verifier": {
-        "checks": ["pytest -q tests/acceptance", "python3 lint.py"],
+        "checks": [f"{shlex.quote(sys.executable)} -m pytest -q tests/acceptance", "python3 lint.py"],
         "rules": [
             {"id": "LNT-1", "message": "[LNT-1] bad value -> use a good value . run bh check"}
         ],
