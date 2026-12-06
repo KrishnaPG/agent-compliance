@@ -55,7 +55,9 @@ def test_hooks_run_through_uv_with_the_managed_interpreter():
         for h in g["hooks"]
     ]
     assert commands
-    assert all(c.startswith("uv run --script --no-config --managed-python ") for c in commands)
+    gate = 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh" "${CLAUDE_PLUGIN_ROOT}/hooks/'
+    assert all(c.startswith(gate) for c in commands)  # the gate ends a non-builder session before uv (test_hook_gate)
+    assert "exec uv run --script --no-config --managed-python \"$1\"" in (PLUGIN / "hooks" / "gate.sh").read_text()
 
 
 @pytest.mark.parametrize("path", [p for p in SCRIPTS if header(p)["dependencies"]], ids=lambda p: p.name)
