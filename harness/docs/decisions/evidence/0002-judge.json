@@ -1,0 +1,232 @@
+{
+  "schema_version": "1.0.0",
+  "command": "decide",
+  "options": [
+    {
+      "id": "O1",
+      "targets": [
+        "P7 partly: same command but fails on each new path (record :18)",
+        "R10/credentials: reads blocked outside clone (bhbuilder.py:110)",
+        "No new service: yes"
+      ],
+      "rules": [
+        {
+          "id": "RL-08",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-05",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-15",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-30",
+          "verdict": "pass"
+        },
+        {
+          "id": "LC-26",
+          "verdict": "fail"
+        },
+        {
+          "id": "NO-20",
+          "verdict": "fail"
+        },
+        {
+          "id": "PR-08",
+          "verdict": "unknown"
+        },
+        {
+          "id": "CF-01",
+          "verdict": "unknown"
+        }
+      ]
+    },
+    {
+      "id": "O2",
+      "targets": [
+        "P7/P3/Twelve-Factor: same just test as measurer (bhcore.py:474)",
+        "P6/R4: tests owned read-only",
+        "R10/ID-11/ID-03: own account, no tokens, removal path",
+        "RL-06: RuntimeMaxSec",
+        "RL-07: new unit on same clone, cgroup killed",
+        "RL-16: transient unit, own uid",
+        "No new service: systemd already on host"
+      ],
+      "rules": [
+        {
+          "id": "RL-08",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-05",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-15",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-30",
+          "verdict": "pass"
+        },
+        {
+          "id": "LC-26",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-20",
+          "verdict": "pass"
+        },
+        {
+          "id": "PR-08",
+          "verdict": "pass"
+        },
+        {
+          "id": "CF-01",
+          "verdict": "unknown"
+        },
+        {
+          "id": "NO-22",
+          "verdict": "unknown"
+        },
+        {
+          "id": "PF-09",
+          "verdict": "pass"
+        }
+      ]
+    },
+    {
+      "id": "O3",
+      "targets": [
+        "R10/P6: strongest boundary",
+        "P7: same command only if image tracks mise.toml",
+        "RL-06/RL-07: discard VM"
+      ],
+      "rules": [
+        {
+          "id": "RL-08",
+          "verdict": "unknown"
+        },
+        {
+          "id": "NO-05",
+          "verdict": "unknown"
+        },
+        {
+          "id": "NO-15",
+          "verdict": "fail"
+        },
+        {
+          "id": "NO-30",
+          "verdict": "pass"
+        },
+        {
+          "id": "LC-26",
+          "verdict": "fail"
+        },
+        {
+          "id": "NO-20",
+          "verdict": "fail"
+        },
+        {
+          "id": "PF-09",
+          "verdict": "fail"
+        },
+        {
+          "id": "PR-08",
+          "verdict": "unknown"
+        },
+        {
+          "id": "CF-01",
+          "verdict": "unknown"
+        }
+      ]
+    },
+    {
+      "id": "O4",
+      "targets": [
+        "P7/Twelve-Factor: same command, no sandbox",
+        "No new service: yes",
+        "P6/R4: structural (commit_build, R4)"
+      ],
+      "rules": [
+        {
+          "id": "RL-08",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-05",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-15",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-22",
+          "verdict": "fail"
+        },
+        {
+          "id": "NO-30",
+          "verdict": "pass"
+        },
+        {
+          "id": "LC-26",
+          "verdict": "pass"
+        },
+        {
+          "id": "NO-20",
+          "verdict": "pass"
+        },
+        {
+          "id": "PR-08",
+          "verdict": "unknown"
+        },
+        {
+          "id": "CF-01",
+          "verdict": "pass"
+        }
+      ]
+    }
+  ],
+  "recommended": "O2",
+  "jobs": [
+    {
+      "job": "judge",
+      "label": "decide:0002-builder-isolation",
+      "agent": "harness-judge",
+      "key": "260b5c026c21de47",
+      "mode": "login",
+      "ok": true,
+      "cost_usd": 0.061504,
+      "tokens": {
+        "input": 6,
+        "output": 2727,
+        "cache_read": 10140,
+        "cache_write": 8302
+      },
+      "duration_ms": 19585,
+      "turns": 4,
+      "subtype": "success",
+      "kind": "agent",
+      "role": "judge",
+      "item": "decide",
+      "started_at": "2026-12-06T13:22:06+00:00",
+      "ended_at": "2026-12-06T13:22:27+00:00",
+      "objections": [
+        "O4 puts the forge token, .env and SSH keys in the builder's reach, which breaks R10, ID-11 and ID-01 -> keep isolation and use O2.",
+        "O1 keeps adding per-path allowances (7 symptoms in the fr8x run) and runs as the operator's account -> one account plus unit boundary (O2) declares the environment once.",
+        "O2 `IPAddressAllow=` takes IPs, not hostnames; the model API endpoint's addresses can change -> resolve them at launch from the installation record (CF-01), or use a local proxy; the record does not say which.",
+        "O2 sudoers rule lets the operator launch a unit as another uid: ID-14 needs an explicit owner decision, and the rule must pin the exact argv, which the record does not show.",
+        "O2 gives Claude Code full permissions in the builder account, which needs the model API credential; the record does not say where it lives or how it stays out of args and logs (ID-01) -> a root-owned credential file read only by the builder, passed through unit LoadCredential=.",
+        "O2 says the install stage places the toolchain in a host location readable by every account, and also that the program installs the toolchain into the clone: two places declare it (NO-20) -> pick one owner.",
+        "O3 needs a VM image kept in step with mise.toml and the lock files, a kernel and boot plumbing, with no measured need (PF-09, NO-15) -> use it only if O2's boundary is shown to be breached."
+      ],
+      "falsifying_calls": [
+        "As the operator, run `sudo systemd-run --uid=fr8x-builder --wait --collect -p ProtectHome=tmpfs -p BindPaths=<clone> -p ReadWritePaths=<clone> -p IPAddressDeny=any bh check` in a clone owned by the builder. If it fails to run `just test` the way the measurer does (for example, it can't read the toolchain or the test cache), or `cat ~/.ssh/id_*` or `cat <project>/.env` succeeds inside the unit, O2 is wrong."
+      ]
+    }
+  ]
+}
