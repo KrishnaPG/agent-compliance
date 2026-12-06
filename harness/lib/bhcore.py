@@ -324,6 +324,12 @@ class Config:
             return []
         return [(self.dir / r).resolve() for r in (rel if isinstance(rel, list) else [rel])]
 
+    @property
+    def writable(self) -> list[Path]:
+        """Host folders the project's test entry may write in the seal (``commands.test.writable``):
+        a shared build or test cache outside every checkout, such as Bazel's (decision 0049 in fr8x)."""
+        return [Path(os.path.expanduser(p)) for p in self.commands.get("test", {}).get("writable", [])]
+
     def slot(self, n: int) -> dict[str, Any]:
         s = self.data.get("slots", {})
         return {"slot": n, "port_base": s.get("port_base", 20000) + n * s.get("port_stride", 100)}
@@ -342,7 +348,19 @@ def _suites(xml: Any) -> list[Any]:
 
 
 def read_junit(path: Path) -> Any:
-    """The JUnit XML file as junitparser reads it; HarnessError when unreadable or not a report."""
+    """The JUnit XML file as junitparser reads it; HarnessError when unreadable or not a report. A
+    glob (``{out}/junit/*.xml``, one report per suite, as CI report readers take them) is every
+    matching report in one ``<testsuites>``; HarnessError when none matches."""
+    if any(c in path.name for c in "*?["):
+        files = sorted(path.parent.glob(path.name))
+        if not files:
+            raise HarnessError(f"junit {path}: no report matches")
+        merged = JUnitXml()
+        for f in files:
+            xml = read_junit(f)
+            for suite in [xml] if isinstance(xml, TestSuite) else _suites(xml):
+                merged.add_testsuite(suite)
+        return merged
     try:
         return JUnitXml.fromfile(str(path))
     except (OSError, ET.ParseError, JUnitXmlError) as e:
@@ -587,7 +605,7 @@ def measure_item(
         mine = mine + [{"item": item, "metric": "rules.violations", "op": "==", "value": 0}]
 
     def step(name: str, cmd: str) -> bool:
-        r = _run(_render(cmd, ctx), workdir, root, env, timeout, [cfg.dir / HDIR], [out])
+        r = _run(_render(cmd, ctx), workdir, root, env, timeout, [cfg.dir / HDIR], [out, *cfg.writable])
         r["name"] = name
         runs.append(r)
         if r["exit"] != 0:
@@ -726,7 +744,8 @@ def _result_path(template: str, ctx: dict[str, Any], root: Path) -> Path:
     """Resolve a result file and unlink any copy left by an earlier run, so it cannot be reused."""
     p = Path(_render(template, ctx))
     p = p if p.is_absolute() else root / p
-    p.unlink(missing_ok=True)
+    for old in sorted(p.parent.glob(p.name)) if any(c in p.name for c in "*?[") else [p]:
+        old.unlink(missing_ok=True)
     return p
 
 
@@ -1440,6 +1459,11 @@ def _measure_key(top: Path, base: str, sha: str, cfg: Config, packet: str | None
     return digest([sha, sorted(plan), packet])
 
 
+def _declared_junit(template: str, out: Path) -> Path:
+    """The report path the configuration declares (``commands.test.junit``), under this run's ``out``."""
+    return Path(_render(template, {"out": out}))
+
+
 def _find_done(root: Path, key: str) -> Path | None:
     """The finished output directory with this key, if one exists."""
     for d in sorted(root.glob("*-*")):
@@ -1598,7 +1622,7 @@ def tests_pass(cfg: Config, ref: str) -> dict[str, Any]:
         env = dict(_project_environ(), BH_OUT=str(co))
         prepare(cfg, co, env, {"out": co, "workdir": co, "root": co, **cfg.slot(0)})
         cmd = _test_cmd(co, co / ".bh-junit.xml", env)
-        r = _run(cmd, co, co, env, float(cfg.data.get("commands", {}).get("timeout_s", 600)), [top / HDIR])
+        r = _run(cmd, co, co, env, float(cfg.data.get("commands", {}).get("timeout_s", 600)), [top / HDIR], cfg.writable)
     return {"passed": r["exit"] == 0, "cmd": cmd, "tail": r["tail"][-300:]}
 
 
@@ -2051,14 +2075,23 @@ def measure_ref(
             cmd = _test_cmd(co, co / ".bh-junit-0.xml", recipe_env)
             plan = [(cmd, cmd, recipe_env)]
         for n, (label, cmd, extra) in enumerate(plan):
-            r = _run(cmd, co, co, env | extra, timeout, seal)
+            declared = None if listed else cfg.data.get("commands", {}).get("test", {}).get("junit")  # the recipe's own reports too
+            if declared:
+                _result_path(declared, {"out": out}, co)  # no report of an earlier run is read
+            r = _run(cmd, co, co, env | extra, timeout, seal, cfg.writable)
             checks_run.append(label)
             junit = co / f".bh-junit-{n}.xml"
             found: list[Any] = []
             try:
-                xml = read_junit(junit)
-                found = _cases(xml)
-                reports += _named(xml, label)
+                xmls = [read_junit(junit)] if junit.is_file() or not declared else []
+                if declared:
+                    with contextlib.suppress(HarnessError):  # the recipe may leave none: the pytest report then stands alone
+                        xmls.append(read_junit(_declared_junit(declared, out)))
+                    if not xmls:
+                        raise HarnessError(f"junit {junit}: no report, nor any at {declared}")
+                for xml in xmls:
+                    found += _cases(xml)
+                    reports += _named(xml, label)
             except HarnessError as e:
                 if (len(plan) == 1 or "pytest" in cmd) and not setup_error:
                     errors.append(f"{e}; the test command said: {r['tail'][-300:]}")

@@ -559,7 +559,7 @@
         },
         "junit": {
           "type": "string",
-          "description": "JUnit XML path; default {out}/junit.xml."
+          "description": "JUnit XML path, or a glob of one report per suite ({out}/junit/*.xml) read as one; default {out}/junit.xml."
         },
         "pending": {
           "type": "string",
@@ -568,6 +568,14 @@
         "environment": {
           "type": "string",
           "description": "Name of an entry of `environments`: the test command runs there, and the result records where it ran. Default: this machine (local)."
+        },
+        "writable": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Host folders the command may write in the measurer's seal: a shared build or test cache outside every checkout (Bazel's disk cache). ~ is the user's home."
         }
       }
     },
