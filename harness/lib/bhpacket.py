@@ -592,6 +592,27 @@ def register(root: Path, clone: Path, digest: str) -> None:
             shutil.copy2(src, clone / o["path"])
 
 
+def install_as_builder(
+    config: dict[str, Any], policy: dict[str, Any], clone: Path, plugin_root: Path
+) -> tuple[list[dict[str, str]], str]:
+    """(facts, refusal). The project's install stage run in the clone as the builder account, with network, before the
+    builder starts (decision 0002): the measurer's own install (``commands.env_setup``, else the one the lockfiles name),
+    so the builder's ``bh check`` runs what the measurer runs. A failure refuses the launch with a teaching line."""
+    import bhinfer
+
+    own = (config.get("commands") or {}).get("env_setup")
+    todo = [own] if own else bhinfer.infer(clone).get("install", {}).get("value", [])
+    facts: list[dict[str, str]] = []
+    for cmd in todo:
+        p = subprocess.run(bhbuilder.runner_argv(policy, clone, plugin_root, ["sh", "-c", cmd]), capture_output=True, text=True)
+        facts.append({"kind": "builder_install", "detail": f"`{cmd}` as the builder account: exit {p.returncode}"})
+        if p.returncode:
+            tail = (p.stdout + p.stderr)[-300:]
+            return facts, (f"[builder-install] `{cmd}` failed as the builder account (exit {p.returncode}): {tail} -> make the "
+                           "project's install stage run as that account (its toolchain, caches and network) . decision 0002")
+    return facts, ""
+
+
 def launch_builder(
     root: Path,
     item: str,
@@ -616,15 +637,27 @@ def launch_builder(
     policy = bhbuilder.launch_policy(config)
     digest = custody_store(root, raw)
     base = base or bhorch.git(root, "rev-parse", "HEAD").stdout.strip()  # the base commit the program records
-    clone = root / CLONES_DIR / f"{item}-{digest[:12]}-{base[:12]}"  # one clone per packet and base
-    bhbuilder.make_clone(root, clone, base)
+    clone = bhbuilder.clones_dir(root, policy) / f"{item}-{digest[:12]}-{base[:12]}"  # one clone per packet and base
+    plugin_root = Path(__file__).resolve().parents[2]
+    runner = bool(policy.get("runner"))
+    bhbuilder.make_clone(root, clone, base, shared=not runner)
     register(root, clone, digest)
-    built = bhbuilder.builder_settings(packet, root, clone, Path(__file__).resolve().parents[2], config.get("sandbox"))
-    probed, refusal = bhbuilder.probe_host(built, clone, policy)
-    if refusal:
-        return 1, "", refusal + "\n"
-    facts = [*facts, *probed]
-    settings = bhbuilder.write_settings(root, clone, built)
+    if runner:  # decision 0002: the account and its unit are the boundary; the program installs, then the builder works
+        installed, refusal = install_as_builder(config, policy, clone, plugin_root)
+        if refusal:
+            return 1, "", refusal + "\n"
+        facts = [*facts, *installed]
+        access = ["--permission-mode", "bypassPermissions"]
+    else:
+        built = bhbuilder.builder_settings(packet, root, clone, plugin_root, config.get("sandbox"))
+        probed, refusal = bhbuilder.probe_host(built, clone, policy)
+        if refusal:
+            return 1, "", refusal + "\n"
+        facts = [*facts, *probed]
+        settings = bhbuilder.write_settings(root, clone, built)
+        # Bash is never pre-approved: the sandbox's auto-allow is its only way in
+        tools = ",".join(t for t in bhorch.agent_def(BUILDER_AGENT)["tools"] if t != "Bash")
+        access = ["--permission-mode", "dontAsk", "--settings", str(settings), "--allowedTools", tools]
     # A login-mode launch with the plugin: bare mode runs no hooks, and the packet arrives by a hook.
     argv = [
         os.environ.get("BH_CLAUDE", "claude"),
@@ -633,16 +666,13 @@ def launch_builder(
         "json",
         "--no-session-persistence",
         *(["--max-budget-usd", str(usd)] if usd else []),  # the run's per-job cap (budgets.job_usd)
-        "--permission-mode",
-        "dontAsk",
-        "--settings",
-        str(settings),
+        *access,
         "--json-schema",  # the round's end: empty, or claims that a failing acceptance test is faulty
         json.dumps(bhorch.job_schema("builder")),
-        "--allowedTools",  # Bash is never pre-approved: the sandbox's auto-allow is its only way in
-        ",".join(t for t in bhorch.agent_def(BUILDER_AGENT)["tools"] if t != "Bash"),
         *bhorch.mode_flags("login", None, BUILDER_AGENT),
     ]
+    if runner:
+        argv = bhbuilder.runner_argv(policy, clone, plugin_root, ["claude", *argv[1:]])  # the builder account's own CLI
     started = datetime.now(UTC)
     before = bhorch.git(clone, "rev-parse", "HEAD").stdout.strip()  # a later round starts from the last round's commit
     try:
@@ -684,7 +714,9 @@ def commit_build(root: Path, item: str) -> tuple[int, str, str]:
     """The program's own commit of the builder's change in the item's clone (also run by launch)."""
     packet, raw = load_packet(root, item)
     digest = hashlib.sha256(raw).hexdigest()
-    clones = sorted((root / CLONES_DIR).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime)
+    cfg = root / ".brick-harness" / "config.json"
+    policy = bhbuilder.launch_policy(json.loads(cfg.read_bytes()) if cfg.is_file() else {})
+    clones = sorted(bhbuilder.clones_dir(root, policy).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime)
     if not clones:
         return 1, "", f"[commit_build] no clone of {item} under {CLONES_DIR} -> launch the builder first . {SPEC}\n"
     sha, facts = publish_build(root, clones[-1], packet, digest)

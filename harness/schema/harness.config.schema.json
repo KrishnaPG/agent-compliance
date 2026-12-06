@@ -400,6 +400,17 @@
           },
           "description": "Host sockets the sandbox hides when sockets are not allowed."
         },
+        "runner": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Decision 0002: the command that runs a builder as its own account in its own systemd unit, such as [\"sudo\", \"-n\", \"/usr/local/libexec/bh-builder-run\"]. The harness appends the clone, the plugin root, -- and the command. Empty (default): the Claude Code sandbox."
+        },
+        "clones_root": {
+          "type": "string",
+          "description": "Decision 0002: the folder the runner's clones live in (the launcher's BUILDS_ROOT), group-writable by the operator and the builder account."
+        },
         "unix_socket_probe": {
           "type": "array",
           "items": {
