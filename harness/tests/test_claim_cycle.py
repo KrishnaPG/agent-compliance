@@ -113,3 +113,39 @@ def test_the_plan_message_reader_reads_exactly_what_its_writer_writes():
     refused = bhcore.plan_message("gh-1", "gh-1@d", refused=["AC4 greps the source -> assert the behaviour", "two\nlines"])
     assert bhcore.is_plan("gh-1", refused) and bhcore.refusal(refused) == ["AC4 greps the source -> assert the behaviour", "two lines"]
     assert bhcore.refusal(bhcore.plan_message("gh-1", "gh-1@d", reviewed="r")) is None and bhcore.REVIEWED not in refused
+
+
+def test_a_finding_that_quotes_a_trailer_never_admits_a_refused_version(toy):  # noqa: F811
+    """Trailers are read line-anchored (git-interpret-trailers): a refused version whose finding quotes
+    ``Reviewed-by`` is still refused."""
+    head, f = git(toy, "rev-parse", "HEAD"), "tests/acceptance/test_x.py"
+    msg = bhcore.plan_message("x", "x@d", refused=[f"the test parses {bhcore.REVIEWED}abc from a message"], by="d" * 64)
+    sha = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {f: "def test_x():\n    assert 0\n"}, msg)
+    assert not bhcore.admitted(toy, sha) and bhcore.refusal(msg) and bhcore.plan_commit(toy, "x") == sha
+
+
+def test_the_program_reads_git_as_it_parses_it_whatever_the_users_config(toy):  # noqa: F811
+    """Hermetic tool output: a user's diff.noprefix or color settings never change what the program parses."""
+    (toy / "a.py").write_text("x = 1\n")
+    commit_all(toy, "a")
+    (toy / "a.py").write_text("x = 2\n")
+    commit_all(toy, "b")
+    git(toy, "config", "diff.noprefix", "true")
+    git(toy, "config", "color.ui", "always")
+    out = bhcore._git(toy, "diff", "HEAD~1", "HEAD")
+    assert "--- a/a.py" in out and "+++ b/a.py" in out and "\x1b[" not in out
+
+
+def test_every_job_of_the_reviewer_agent_is_read_only(toy):  # noqa: F811
+    """Least privilege: whatever job the reviewer agent runs, it gets git's read-only commands, never Bash."""
+    import bhorch
+    from test_bhorch import orch
+
+    o, checked = orch(toy), 0
+    for job, (agent, _) in bhorch.JOBS.items():
+        if agent == "harness-reviewer":
+            args = o.argv(job, {}, "login")
+            tools = args[args.index("--allowedTools") + 1].split(",")
+            assert "Bash" not in tools and "Bash(git diff:*)" in tools, (job, tools)
+            checked += 1
+    assert checked >= 2  # review and regression_row at least

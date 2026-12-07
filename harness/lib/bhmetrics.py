@@ -26,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from bhcore import HDIR, RESULT_VERSION, Config, HarnessError
+from bhcore import HDIR, RESULT_VERSION, Config, HarnessError, git_argv
 from bhtracker import Tracker, item_id
 
 BASELINE = f"{HDIR}/metrics-baseline.json"
@@ -47,7 +47,7 @@ def _ts(s: str) -> float:
 def merges(top: Path) -> tuple[dict[str, float], float]:
     """Item -> commit time of its first merge commit; and the commit time of HEAD."""
     run = lambda *a: subprocess.run(  # noqa: E731
-        ["git", "-C", str(top), *a], capture_output=True, text=True, check=True
+        [*git_argv(top), *a], capture_output=True, text=True, check=True
     ).stdout
     found: dict[str, float] = {}
     for line in run("log", "--reverse", "--format=%ct\t%s", "--grep=^brick-harness: merge").splitlines():

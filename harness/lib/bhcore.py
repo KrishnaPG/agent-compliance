@@ -730,15 +730,25 @@ def target_keys(targets: list[dict[str, Any]]) -> set[tuple[Any, ...]]:
     return {(t["item"], t["metric"], t["op"], t["value"]) for t in targets}
 
 
+# The output the program parses, fixed whatever the user's git config says (hermetic tool output): a
+# user's diff.noprefix, mnemonicPrefix, relative, color or quoted paths would change it.
+GIT_PARSED = ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false", "-c", "color.ui=never", "-c", "core.quotePath=false"]
+
+
+def git_argv(top: Path) -> list[str]:
+    """The one way the harness starts git: in ``top``, with the output it parses pinned (``GIT_PARSED``)."""
+    return ["git", "-C", str(top), *GIT_PARSED]
+
+
 def _git(top: Path, *a: str) -> str:
-    p = subprocess.run(["git", "-C", str(top), *a], capture_output=True, text=True)
+    p = subprocess.run([*git_argv(top), *a], capture_output=True, text=True)
     if p.returncode != 0:
         raise HarnessError(f"git {' '.join(a)}: {p.stderr.strip()}")
     return p.stdout.strip()
 
 
 def _git_ok(top: Path, *a: str) -> bool:
-    return subprocess.run(["git", "-C", str(top), *a], capture_output=True).returncode == 0
+    return subprocess.run([*git_argv(top), *a], capture_output=True).returncode == 0
 
 
 def _under(p: Path, top: Path) -> str:
@@ -941,7 +951,7 @@ def _checkout_paths(co: Path, rev: str, names: list[str]) -> None:
     if not names:
         return
     p = subprocess.run(
-        ["git", "-C", str(co), "checkout", rev, "--pathspec-from-file=-", "--pathspec-file-nul"],
+        [*git_argv(co), "checkout", rev, "--pathspec-from-file=-", "--pathspec-file-nul"],
         input="\0".join(names) + "\0",
         capture_output=True,
         text=True,
@@ -1299,7 +1309,7 @@ def snapshot_working_tree(top: Path) -> str:
         }
 
         def git(*a: str) -> str:
-            p = subprocess.run(["git", "-C", str(top), *a], capture_output=True, text=True, env=env)
+            p = subprocess.run([*git_argv(top), *a], capture_output=True, text=True, env=env)
             if p.returncode != 0:
                 raise HarnessError(f"git {' '.join(a)}: {p.stderr.strip()}")
             return p.stdout.strip()
@@ -2561,7 +2571,7 @@ def out_ignored(cfg: Config, top: Path) -> bool:
     if out is None or not out.is_relative_to(top):
         return True
     probe = str((out / "x").relative_to(top))  # a dir-only pattern (out/) matches its contents
-    cmd = ["git", "-C", str(top), "check-ignore", "-q", probe]
+    cmd = [*git_argv(top), "check-ignore", "-q", probe]
     return subprocess.run(cmd, capture_output=True).returncode == 0
 
 
@@ -2627,7 +2637,7 @@ def commit_on_ref(top: Path, ref: str | None, parent: str, files: dict[str, str 
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
 
         def g(*a: str, stdin: str | None = None) -> str:
-            p = subprocess.run(["git", "-C", str(top), *a], input=stdin, capture_output=True, text=True, env=env)
+            p = subprocess.run([*git_argv(top), *a], input=stdin, capture_output=True, text=True, env=env)
             if p.returncode:
                 raise HarnessError(f"git {a[0]}: {p.stderr.strip()[:200]}")
             return p.stdout.strip()
@@ -2659,7 +2669,7 @@ def _moved_vs_head(cfg: Config, top: Path) -> list[str]:
 
 def _not_ignored(top: Path, paths: list[str]) -> list[str]:
     """Drop paths git ignores (git add refuses an explicitly named ignored path)."""
-    cmd = ["git", "-C", str(top), "check-ignore", "--stdin"]
+    cmd = [*git_argv(top), "check-ignore", "--stdin"]
     p = subprocess.run(cmd, input="\n".join(paths), capture_output=True, text=True)
     ignored = set(p.stdout.splitlines())
     return [x for x in paths if x not in ignored]
@@ -2948,7 +2958,7 @@ def _merge_tree(top: Path, ours: str, theirs: str) -> tuple[str | None, list[str
     tree. A conflicted tree holds git's conflict-marker blobs at those paths; ``(None, [])``
     when git refuses to merge at all (e.g. unrelated histories)."""
     p = subprocess.run(
-        ["git", "-C", str(top), "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs],
+        [*git_argv(top), "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs],
         capture_output=True,
         text=True,
     )
@@ -2976,7 +2986,7 @@ class _ScratchIndex:
 
     def git(self, *a: str, stdin: str | None = None) -> str:
         r = subprocess.run(
-            ["git", "-C", str(self.top), *a], input=stdin, capture_output=True, text=True, env=self.env
+            [*git_argv(self.top), *a], input=stdin, capture_output=True, text=True, env=self.env
         )
         if r.returncode != 0:
             raise HarnessError(f"git {' '.join(a)}: {r.stderr.strip()}")
@@ -3015,6 +3025,12 @@ PLAN_SUBJECT = "brick-harness: acceptance {item}"
 REFUSED = "Refused-by: bh-review "  # a version of the tests the gate refused: kept on the branch, never built on
 
 
+def trailer(message: str, key: str) -> str | None:
+    """A trailer's value, read line-anchored as git-interpret-trailers reads it (a finding that quotes a
+    trailer sits on a ``- `` line and is never one); None when the message has none."""
+    return next((ln[len(key):].strip() for ln in message.split("\n") if ln.startswith(key)), None)
+
+
 def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", refused: list[str] | None = None, by: str = "") -> str:
     """The one writer of a plan commit's message: the subject ``brick-harness: acceptance <item>`` (with
     ``: <note>`` for a correction), a blank line, then trailers (git-interpret-trailers): ``Packet``, and
@@ -3028,7 +3044,7 @@ def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", ref
 
 def refusal(message: str) -> list[str] | None:
     """The gate's findings on a refused version (``plan_message``), or None when it was not refused."""
-    if REFUSED not in message:
+    if trailer(message, REFUSED) is None:
         return None
     return [ln[2:] for ln in message.split("\n") if ln.startswith("- ")]
 
@@ -3054,7 +3070,7 @@ def gate_base(top: Path, item: str, tip: str) -> tuple[str, list[str]]:
     change from that base. Returns (base, foreign): every other commit above it, which the gate refuses."""
     foreign = []
     for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{tip}"):
-        if REVIEWED in body or AWAITING in body:
+        if trailer(body, REVIEWED) is not None or trailer(body, AWAITING) is not None:
             return sha, foreign
         if not is_plan(item, body):
             foreign.append(sha)
@@ -3063,7 +3079,7 @@ def gate_base(top: Path, item: str, tip: str) -> tuple[str, list[str]]:
 
 def admitted(top: Path, plan: str) -> bool:
     """Whether a plan commit passed the gate: read from the commit itself, never from a record."""
-    return REVIEWED in _git(top, "log", "-1", "--format=%B", plan)
+    return trailer(_git(top, "log", "-1", "--format=%B", plan), REVIEWED) is not None
 
 
 def plan_commit(top: Path, item: str) -> str:
@@ -3080,7 +3096,7 @@ def plan_commit(top: Path, item: str) -> str:
         return ""
     plans = [(sha, body) for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{ref}") if is_plan(item, body)]
     # the newest admitted one, which every build, budget and merge reads; else the newest draft
-    return next((sha for sha, body in plans if REVIEWED in body), plans[0][0] if plans else "")
+    return next((sha for sha, body in plans if trailer(body, REVIEWED) is not None), plans[0][0] if plans else "")
 
 
 def plan_base(top: Path, item: str, sha: str) -> str:
@@ -3808,7 +3824,7 @@ def _uncommitted(cfg: Config, top: Path | None, scoreboard: bool = False) -> lis
 def dirty_paths(top: Path, paths: list[str] | None = None) -> list[str]:
     """Repository-relative paths (of ``paths``, default all) whose working copy differs from HEAD
     or that are untracked and not ignored: ``git status --porcelain -z`` (renames off)."""
-    cmd = ["git", "-C", str(top), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]
+    cmd = [*git_argv(top), "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]
     out = subprocess.run([*cmd, "--", *(paths or [])], capture_output=True, text=True).stdout
     return [e[3:] for e in out.split("\0") if e]  # each entry: XY<space>path
 
@@ -5331,7 +5347,7 @@ def _show_at(top: Path | None, ref: str | None, rel: str) -> str | None:
     as it is in commit ``ref``, or None."""
     if top is None or not ref:
         return None
-    p = subprocess.run(["git", "-C", str(top), "show", f"{ref}:{rel}"], capture_output=True)
+    p = subprocess.run([*git_argv(top), "show", f"{ref}:{rel}"], capture_output=True)
     return p.stdout.decode(errors="replace") if p.returncode == 0 else None
 
 

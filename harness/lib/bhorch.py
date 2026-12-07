@@ -126,7 +126,7 @@ def sha(obj: Any) -> str:
 
 
 def git(top: Path, *a: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    p = subprocess.run(["git", "-C", str(top), *a], capture_output=True, text=True)
+    p = subprocess.run([*bhcore.git_argv(top), *a], capture_output=True, text=True)
     if check and p.returncode != 0:
         raise HarnessError(f"git {' '.join(a)}: {p.stderr.strip() or p.stdout.strip()}")
     return p
@@ -425,7 +425,7 @@ class Orchestrator:
         agent, phase = JOBS[job]
         ad = agent_def(agent)
         tools = ad["tools"]
-        if job == "review":  # read only: git's read-only commands instead of every command
+        if agent == "harness-reviewer":  # every job of a reviewer is read only: git's read-only commands, not every command (least privilege)
             tools = [t for t in tools if t != "Bash"] + READ_ONLY_BASH
         dirs = [self.jobs_dir, PLUGIN_ROOT]
         args = [
