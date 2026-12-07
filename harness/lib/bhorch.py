@@ -1378,11 +1378,12 @@ class Orchestrator:
             else:
                 rulings.add(str(d.get("id")))
         out: list[str] = []
+        targets = ", ".join([f"{f}:{a}" + (f"-{b}" if b != a else "") for f, a, b in ranges] + sorted(rulings))  # every valid target, so the rejection teaches (P5)
         for c in packet.get("acceptance", []) if ranges else []:
             for t in c.get("traces_to", []):
                 f, _, n = str(t).rpartition(":")
                 if str(t) not in rulings and not any(f == rf and n.isdigit() and a <= int(n) <= b for rf, a, b in ranges):
-                    out.append(bhcore._teach("criteria", f"{c.get('id')} traces to {t}, no passage the packet cites", "trace it to the line of the cited passage that makes the requirement", "a criterion asks only what a cited passage requires"))
+                    out.append(bhcore._teach("criteria", f"{c.get('id')} traces to {t}, no passage the packet cites", f"trace it to the line of the cited passage that makes the requirement, or to the id of the owner's ruling that makes it (one of: {targets})", "a criterion asks only what a cited passage or an owner's ruling requires"))
         return out
 
     def rounds_left(self, item: str, digest: str, budget: int) -> int:

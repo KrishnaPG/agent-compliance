@@ -11,6 +11,7 @@ LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 
 import bhcore  # noqa: E402
+import bhorch  # noqa: E402
 import bhpacket  # noqa: E402
 from test_bhorch import ACCEPT, JSON_WRITER, fake, orch, run  # noqa: E402, F401  (fake is a fixture)
 from test_toy import commit_all, git, toy  # noqa: E402, F401
@@ -189,7 +190,7 @@ def test_a_spec_gap_outside_the_items_passages_goes_back_to_its_author(toy, fake
     res = run(o.run(skip=["harvest"], only=["json-writer"]))
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"json-writer": "met"}
     fed = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
-    assert any(f"cites no line of a passage json-writer's packet cites" in json.dumps(i.get("feedback")) for i in fed if i.get("task") == "criteria")  # stage 2's author gets it back
+    assert any("cites no line of a passage json-writer's packet cites" in json.dumps(i.get("feedback")) for i in fed if i.get("task") == "criteria")  # stage 2's author gets it back
     assert not [q for q in res["owner_questions"] if "which make" in q["summary"]]
 
 
@@ -215,7 +216,7 @@ def test_each_stage_is_validated_before_the_next_and_each_defect_goes_back_to_it
     fed = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
     crit = [i for i in fed if i.get("task") == "criteria" and i.get("feedback")]
     tests = [i for i in fed if i.get("task") == "test_author" and i.get("feedback")]
-    assert any("traces to PLAN.md:6" in json.dumps(i["feedback"]) for i in crit)  # the criteria defect, to its author
+    assert any("traces to PLAN.md:6" in json.dumps(i["feedback"]) and f"{SPEC}:" in json.dumps(i["feedback"]) for i in crit)  # the criteria defect, to its author, naming the valid targets
     assert any("cannot be tested as written" in json.dumps(i["feedback"]) for i in crit)  # the test writer's claim, upstream
     assert not any("traces to" in json.dumps(i["feedback"]) for i in tests)  # never to the test writer
 
@@ -328,3 +329,14 @@ def test_a_changed_model_is_a_new_input_and_a_failure_with_no_answer_never_spend
     o3.cfg.data["models"] = {"test_author": "another"}
     run(o3.run(skip=["harvest"], only=["json-writer"]))
     assert len(fake.calls()) == calls + 1  # another model is another input
+
+
+def test_a_trace_to_a_ruling_passes_and_a_stray_trace_names_every_valid_target():
+    """Traceability (ISO/IEC/IEEE 29148): an owner's ruling (bh-answer, D-n) joins the packet as a requirement,
+    so a criterion may trace to its id; a criterion tracing elsewhere is told every valid target (P5), the
+    rulings included, so the author is never left to guess (fr8x gh-179 traced to the ruling's source file)."""
+    packet = {"constraints": {"decisions": [{"id": "docs/spec.md:3-5", "text": "a\nb\nc"}, {"id": "D-1", "text": "the owner's answer"}]},
+              "acceptance": [{"id": "x-AC1", "traces_to": ["D-1"]}, {"id": "x-AC2", "traces_to": ["docs/spec.md:4"]}, {"id": "x-AC3", "traces_to": ["docs/decisions/0050.md:53"]}]}
+    out = bhorch.Orchestrator.untraced(packet)
+    assert len(out) == 1 and "x-AC3" in out[0], out
+    assert "docs/spec.md:3-5" in out[0] and "D-1" in out[0], out[0]
