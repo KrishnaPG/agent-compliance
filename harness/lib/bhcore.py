@@ -44,8 +44,8 @@ import ast
 import contextlib
 import csv
 import fcntl
-import fnmatch
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -67,6 +67,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import bhinfer
+import bhpaths
 from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
 from junitparser import JUnitXml, JUnitXmlError, TestCase, TestSuite
@@ -130,35 +131,10 @@ LINT_TABLES = ("pytest", "ruff", "mypy", *(t for p in PRESETS.values() for t in 
 # What a builder may not change in a measured ref: the tests, the test and lint config (the
 # test and lint tables of pyproject.toml only), the recipes, the ratchet and packet files, the
 # held-out cases' directory, and the files Python runs at start-up.
-DEFAULT_PROTECTED = [
-    "tests/",
-    "conftest.py",
-    "*/conftest.py",
-    "pytest.ini",
-    "tox.ini",
-    "mypy.ini",
-    "ruff.toml",
-    ".ruff.toml",
-    "pyproject.toml",
-    "tsconfig*.json",
-    "*/tsconfig*.json",
-    ".sqlfluff",
-    ".eslintrc*",
-    "eslint.config.*",
-    ".oxlintrc*",
-    "justfile",
-    "Makefile",
-    f"{HDIR}/ratchet.json",
-    f"{HDIR}/baselines/",
-    f"{HDIR}/packets/",
-    f"{HDIR}/result.json",
-    f"{HDIR}/out/",
-    "out/*/*/result.json",
-    "holdout_files/",
-    "sitecustomize.py",
-    "usercustomize.py",
-    *PRESET_FILES,
-]
+DEFAULT_PROTECTED = [*bhpaths.DEFAULT_PROTECTED, *PRESET_FILES]
+
+
+DEFAULT_EXISTING_TESTS = bhpaths.DEFAULT_EXISTING_TESTS
 
 
 class HarnessError(Exception):
@@ -281,6 +257,7 @@ class Config:
         self.sections: dict[str, str] = self.data.get("sections", {})
         self.protected: list[str] = self.data.get("protected") or DEFAULT_PROTECTED
         self.protected_gap = "protected" in self.data and not self.data["protected"]
+        self.existing_tests: list[str] = self.data.get("existing_tests", DEFAULT_EXISTING_TESTS)
         self.na: dict[str, str] = self.data.get("na", {})
         if self.data.get("tracker"):
             ts = load_schema("tracker")
@@ -772,34 +749,95 @@ def _under(p: Path, top: Path) -> str:
 
 
 def _matches(path: str, patterns: list[str]) -> bool:
-    """A path equals, lies under, or fnmatches one of the patterns (all repository-relative)."""
-    for pat in patterns:
-        pat = pat.rstrip("/")
-        if pat in (".", "") or path == pat or path.startswith(pat + "/"):
-            return True
-        if fnmatch.fnmatchcase(path, pat):
-            return True
-    return False
+    """A path matches one of the patterns: the harness's one matcher (``bhpaths``, decision 0005)."""
+    return bhpaths.matches(path, patterns)
+
+
+KEPT = (".venv", "node_modules")  # dependency folders the install step reconciles with the lockfiles
+
+
+def _kept_dirs(co: Path) -> list[Path]:
+    """The dependency folders (``KEPT``) anywhere in a checkout, outermost only."""
+    out = []
+    for d, subs, _ in os.walk(co):
+        if ".git" in subs:
+            subs.remove(".git")
+        for k in [s for s in subs if s in KEPT]:
+            out.append(Path(d) / k)
+            subs.remove(k)
+    return sorted(out)
+
+
+def _kept_digest(co: Path) -> str:
+    """SHA-256 over the kept folders' paths and bytes (links by target), bytecode caches left out: they
+    are removed at every claim, so no compiled file outlives the measurement that wrote it."""
+    h = hashlib.sha256()
+    for k in _kept_dirs(co):
+        for d, subs, files in sorted(os.walk(k)):
+            subs[:] = sorted(s for s in subs if s != "__pycache__")
+            for f in sorted(files):
+                p = Path(d) / f
+                h.update(str(p.relative_to(co)).encode() + b"\0")
+                h.update(os.readlink(p).encode() if p.is_symlink() else p.read_bytes() if p.is_file() else b"")
+    return h.hexdigest()
+
+
+def seal_kept(co: Path) -> None:
+    """After the install step: a workspace's seal of its kept folders, kept beside it (outside the tree
+    the measured code runs in). Nothing for a checkout that is no workspace."""
+    if (co.parent / f"{co.name}.lock").exists():
+        (co.parent / f"{co.name}.kept").write_text(_kept_digest(co))
 
 
 @contextlib.contextmanager
-def clean_checkout(top: Path, ref: str, dest: Path | None = None) -> Iterator[Path]:
-    """A ``git clone --shared`` of ``top`` at ``ref`` (detached); a temp dir unless ``dest`` is given,
-    which is kept."""
-    tmp = Path(tempfile.mkdtemp(prefix="bh-measure-"))
-    co = dest or tmp / "co"
-    p = subprocess.run(
-        ["git", "clone", "-q", "--shared", "--no-checkout", str(top), str(co)],
-        capture_output=True,
-        text=True,
-    )
-    if p.returncode != 0:
-        raise HarnessError(f"git clone --shared: {p.stderr.strip()}")
-    _git(co, "checkout", "-q", "--detach", ref)
+def workspace(top: Path, ref: str) -> Iterator[tuple[int, Path]]:
+    """A measurement's checkout: a persistent workspace per slot, reset to ``ref`` (a CI runner's
+    reused workspace, cleaned per job). The first free slot is claimed with a kernel lock (flock, no
+    polling), so parallel measurements never share one. The tree is exactly ``ref``'s (``git checkout
+    --force``, ``git clean -ffdx``); only the dependency folders the install step re-syncs to the lockfiles
+    stay (``KEPT``), and the workspace's path is stable, so Bazel's output base and uv's environments stay
+    warm across measurements. Yields (slot, checkout)."""
+    sha = _git(top, "rev-parse", "--verify", ref + "^{commit}")
+    root = clones_dir(top)
+    root.mkdir(parents=True, exist_ok=True)
+    for slot in itertools.count():  # one pass over the slots: each try is a kernel call, never a wait
+        lock = open(root / f"ws-{slot}.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            lock.close()
+    co = root / f"ws-{slot}"
     try:
-        yield co
+        if not (co / ".git").exists():
+            shutil.rmtree(co, ignore_errors=True)
+            p = subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(top), str(co)], capture_output=True, text=True)
+            if p.returncode != 0:
+                raise HarnessError(f"git clone --shared: {p.stderr.strip()}")
+        _git(co, "checkout", "-q", "--force", "--detach", sha)
+        _git(co, "clean", "-q", "-ffdx", *(a for k in KEPT for a in ("-e", k)))
+        # a cache is reused only while it is exactly what the install left (CI caches, verified restore):
+        # a change since the seal, by the measured code or anyone, costs a cold install, never a wrong verdict
+        seal = root / f"ws-{slot}.kept"
+        kept = _kept_dirs(co)
+        for k in kept:
+            for pyc in [p for p in k.rglob("__pycache__") if p.is_dir()]:
+                shutil.rmtree(pyc, ignore_errors=True)
+        if kept and (not seal.exists() or seal.read_text() != _kept_digest(co)):
+            for k in kept:
+                shutil.rmtree(k, ignore_errors=True)
+        seal.unlink(missing_ok=True)  # sealed again by the next install (``prepare``)
+        yield slot, co
     finally:
-        shutil.rmtree(tmp)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+@contextlib.contextmanager
+def clean_checkout(top: Path, ref: str) -> Iterator[Path]:
+    """A checkout of ``ref``: a measurement workspace (``workspace``)."""
+    with workspace(top, ref) as (_, co):
+        yield co
 
 
 _HELD: dict[str, int] = {}
@@ -1276,19 +1314,6 @@ def snapshot_working_tree(top: Path) -> str:
         shutil.rmtree(scratch)
 
 
-def _claim(root: Path, stem: str) -> tuple[int, Path]:
-    """Create the first free ``root/<stem>-<slot>`` (mkdir is atomic, so parallel runs never share one)."""
-    root.mkdir(parents=True, exist_ok=True)
-    for slot in range(10_000):
-        try:
-            d = root / f"{stem}-{slot}"
-            d.mkdir()
-            return slot, d
-        except FileExistsError:
-            continue
-    raise HarnessError(f"no free slot under {root}")
-
-
 def _protected_changes(cfg: Config, top: Path, base: str, sha: str) -> list[tuple[str, str]]:
     """(status, path) of what the ref changed under a protected path; pyproject.toml counts only
     when its test or lint tables differ."""
@@ -1302,6 +1327,23 @@ def _protected_changes(cfg: Config, top: Path, base: str, sha: str) -> list[tupl
             if _tool_cfg(old) == _tool_cfg(new):
                 continue
         out.append((st, path))
+    return out
+
+
+def owner_of(cfg: Config, accept: list[str], path: str, status: str = "M") -> str:
+    """Who may change ``path`` in an item's build: ``bhpaths.owner_of`` with this project's lists."""
+    return bhpaths.owner_of(path, status, cfg.protected, accept, cfg.existing_tests)
+
+
+def _test_author_changes(cfg: Config, top: Path, base: str, sha: str, accept: list[str]) -> list[tuple[str, str]]:
+    """(status, path) of what a build changed that is the test author's (decision 0005): the item's
+    acceptance files and the existing tests it changed or deleted. The protected paths have their own
+    lessons (``_protected_changes``); a test the build adds is the builder's."""
+    out = []
+    for ln in _git(top, "diff", "--name-status", "--no-renames", base, sha).splitlines():
+        st, _, path = ln.partition("\t")
+        if owner_of(cfg, accept, path, st) == "test-author":
+            out.append((st[:1], path))
     return out
 
 
@@ -1510,27 +1552,43 @@ def kept_packet(root: Path, item: str) -> dict[str, Any]:
         return {}
 
 
+TEST_EXTS = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go")
+
+
+def names_file(test_id: str, file: str) -> bool:
+    """Whether a test id (a JUnit ``file`` or ``classname``, or a claimed ``<file>``) names ``file``: the
+    harness's one rule (decision 0005). A dotted module is a path; a runner rooted at the test's own folder
+    (pytest under a Bazel suite) writes the bare module, so the file's path may end with the id."""
+    stem = file.removesuffix(next((e for e in TEST_EXTS if file.endswith(e)), ""))
+    x = test_id.removesuffix(next((e for e in TEST_EXTS if test_id.endswith(e)), ""))
+    x = x if "/" in x else x.replace(".", "/")
+    return stem == x or stem.endswith("/" + x) or x.endswith("/" + stem)
+
+
+def resolve_test(claimed: str, cases: list[Any], files: list[str]) -> tuple[str, tuple[str, str] | None]:
+    """A claimed test (``<file>::<name>``, ``<file>::<Class>::<name>`` or ``<classname>::<name>``) as
+    (the one repository file it names, its JUnit case or None): empty when no file, or more than one,
+    is named."""
+    head, _, name = claimed.rpartition("::")
+    head = head.split(".py::")[0] + ".py" if ".py::" in head else head
+    named = [f for f in files if names_file(head, f)]
+    if len(named) != 1:
+        return "", None
+    case = next(((c.classname, c.name) for c in cases if c.name.split("[")[0] == name and names_file(c._elem.get("file") or c.classname, named[0])), None)
+    return named[0], case
+
+
 def _in_acceptance_files(case: Any, paths: list[str]) -> bool:
     """Whether a JUnit test case comes from one of the packet's acceptance files (``verifier.
-    acceptance_paths``: files, directories or globs). The case's file is its ``file`` attribute, else
-    its ``classname`` read as a module path (pytest writes ``tests.acceptance.test_x``, or ``test_x``
-    when its root is the file's folder, as under a Bazel suite; node's junit reporter writes an
-    absolute ``file``)."""
-    cls = case.classname or ""
-    seen = [x for x in (case._elem.get("file"), cls, cls.replace(".", "/")) if x]
+    acceptance_paths``: files, folders or globs), by the one rule (``names_file``) for a named file and
+    the one matcher (``bhpaths``) for a folder or glob."""
+    ids = [x for x in (case._elem.get("file"), case.classname) if x]
     for p in paths:
-        stem = p.removesuffix("/").rsplit(".", 1)[0] if "." in p.rsplit("/", 1)[-1] else p.removesuffix("/")
-        for x in seen:
-            x = x.rsplit(".", 1)[0] if x.endswith((".py", ".js", ".mjs", ".cjs", ".ts")) else x
-            if "/" in stem and stem.endswith("/" + x):  # a runner whose root is the test's own folder (Bazel's
-                return True  # pytest under a per-suite runfiles root writes classname test_x): the path's tail
-            parts = x.split("/")  # a runner may write an absolute file path: any run of its parts may be the project's path
-            if any(
-                fnmatch.fnmatchcase("/".join(parts[i:k]), stem)
-                for i in range(len(parts))
-                for k in range(i + 1, len(parts) + 1)
-            ):
+        if p.endswith(TEST_EXTS) and not any(ch in p for ch in "*?["):
+            if any(names_file(x, p) for x in ids):
                 return True
+        elif any(bhpaths.matches(x if "/" in x else x.replace(".", "/") + ".py", [p]) for x in ids):
+            return True
     return False
 
 
@@ -1596,6 +1654,7 @@ def prepare(
         if r["exit"] != 0:
             why = f"exit {r['exit']}" if r["exit"] is not None else "timeout"
             return runs, f"env_setup: `{cmd}` {why}: {r['tail'][-300:]}"
+    seal_kept(co)  # a workspace's dependency folders as the install left them
     return runs, None
 
 
@@ -1674,8 +1733,7 @@ def run_alone(cfg: Config, ref: str, cases: list[tuple[str, str]]) -> dict[tuple
     base = plan_base(top, item, sha)
     timeout = float(cfg.data.get("commands", {}).get("timeout_s", 600))
     out: dict[tuple[str, str], str] = {}
-    _, clone = _claim(clones_dir(top), f"alone-{sha[:12]}")
-    with clean_checkout(top, sha, clone) as co:
+    with clean_checkout(top, sha) as co:
         overlay_plan(cfg, top, co, base)
         env = dict(_project_environ())
         if prepare(cfg, co, env, {"item": "", "out": co, "workdir": co, "root": co, "ref": sha, **cfg.slot(0)})[1]:
@@ -1950,7 +2008,7 @@ def diff_facts(
 
 
 def measure_ref(
-    cfg: Config, ref: str = "HEAD", orch: Path | None = None, self_check: bool = False
+    cfg: Config, ref: str = "HEAD", orch: Path | None = None, self_check: bool = False, plan: str | None = None
 ) -> dict[str, Any]:
     """Measure ``ref`` of the repository against its plan commit (merge base with the default
     branch), without a plan or scoreboard: a ``git clone --shared`` checkout, the plan commit's
@@ -2009,7 +2067,7 @@ def measure_ref(
     accept = pk.get("verifier", {}).get("acceptance_paths") or ["tests/acceptance/"]
     item = pk.get("id") or (named[0] if len(named) == 1 else top.name)
     if pk.get("id"):
-        base = plan_base(top, item, sha)
+        base = plan or plan_base(top, item, sha)  # ``plan``: a candidate plan commit is its own base (decision 0005)
     ids = [a["id"] for a in pk.get("acceptance", [])]
 
     def fact(kind: str, detail: str, message: str) -> None:
@@ -2064,9 +2122,16 @@ def measure_ref(
         if t:
             tampered = True
             fact("tampered", f"{st} {path}", _teach(rule, wrong, right, prevent))
-    slot, clone = _claim(clones_dir(top), sha[:12])
-    out = out_root / item / f"{sha[:12]}-{slot}"
-    out.mkdir(parents=True, exist_ok=True)
+    if self_check or trailer:  # a build, or the builder's own check: the existing tests are their author's
+        for st, path in _test_author_changes(cfg, top, base, sha, accept):
+            tampered = True
+            fact("tampered", f"{st} {path}", _teach(
+                "existing-test",
+                f"{path} is the test author's and the build {'deleted' if st == 'D' else 'changed'} it",
+                "restore it; if the item's goal contradicts it, claim it in test_defects (kind unpassable, test as <file>::<name>) and its author decides",
+                "an existing test changes only by its author (separation of duties; decision 0004)",
+            ))
+
     cases: list[Any] = []
     seal = _hidden(top)  # bh check is sealed as the measurer's run is: the builder runs as the operator (decision 0002, O4)
     timeout = float(cfg.data.get("commands", {}).get("timeout_s", 600))
@@ -2077,11 +2142,18 @@ def measure_ref(
     canary_cases: list[Any] = []
     canary_read = False
     reports = JUnitXml()  # one JUnit XML for the whole measurement, the reports of every check
-    with clean_checkout(top, sha, clone) as co:
+    timings: dict[str, Any] = {"checks": []}  # where a measurement's time goes (measure before optimising)
+    t_start = time.monotonic()
+    with workspace(top, sha) as (slot, co):
+        out = out_root / item / f"{sha[:12]}-{slot}"
+        out.mkdir(parents=True, exist_ok=True)
+        timings["checkout_s"] = round(time.monotonic() - t_start, 3)
         overlay_plan(cfg, top, co, base)
         env = dict(_project_environ(), BH_OUT=str(out))
         ctx = {"item": item, "out": out, "workdir": co, "root": co, "ref": sha, **cfg.slot(slot)}
+        t_setup = time.monotonic()
         setup_error = prepare(cfg, co, env, ctx)[1]  # every measurement installs the same way, bh check too
+        timings["setup_s"] = round(time.monotonic() - t_setup, 3)
         hooks_error = None if setup_error else _prepare_hooks(co, env, timeout)
         if setup_error:  # its own fact, whatever the checks then do
             errors.append(setup_error)
@@ -2103,6 +2175,7 @@ def measure_ref(
                 _result_path(declared, {"out": out}, co)  # no report of an earlier run is read
             r = _run(cmd, co, co, env | extra, timeout, seal, cfg.writable)
             checks_run.append(label)
+            timings["checks"].append({"check": label[:120], "s": r.get("seconds")})
             junit = co / f".bh-junit-{n}.xml"
             found: list[Any] = []
             try:
@@ -2255,6 +2328,7 @@ def measure_ref(
         "schema_version": RESULT_VERSION,
         "command": "check" if self_check else "measure",
         "checks_run": checks_run,
+        "timings": {**timings, "total_s": round(time.monotonic() - t_start, 3)},
         "checks_missed": checks_missed,
         "items": [
             {
@@ -2277,14 +2351,7 @@ def measure_ref(
         raise HarnessError(f"result JSON invalid at {bad_result.json_path}: {bad_result.message}")
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     (out / ".key").write_text(key)
-    # The checkout is disposable once its result is recorded in out/: its files and installed
-    # toolchain go; its .git (a --shared clone's few KB: the measured commit and its alternates)
-    # stays as provenance. An unmet one is kept whole only when the project opts in
-    # (commands.keep_failed_clone) to debug it.
-    if met or not cfg.data.get("commands", {}).get("keep_failed_clone", False):
-        for p in clone.iterdir():
-            if p.name != ".git":
-                shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+    # the workspace stays for the next measurement, which resets it to its own commit (``workspace``)
     return result
 
 
@@ -2551,8 +2618,9 @@ def commit_harness(
         return {"committed": bool(staged), "files": files, "head": _git(top, "rev-parse", "HEAD")}
 
 
-def commit_on_ref(top: Path, ref: str, parent: str, files: dict[str, str], message: str) -> str:
-    """A commit of ``files`` (repository-relative path -> text) on ``parent``, set as ``ref``, made in a
+def commit_on_ref(top: Path, ref: str | None, parent: str, files: dict[str, str | None], message: str) -> str:
+    """A commit of ``files`` (repository-relative path -> text) on ``parent``, set as ``ref`` when one is
+    named (a candidate the caller only measures needs none: its id is enough), made in a
     private index (``GIT_INDEX_FILE``): the working tree, the index and HEAD stay as they are. The
     item's plan commit is made this way, so its acceptance tests are on the item's branch only."""
     with tempfile.TemporaryDirectory() as d:
@@ -2566,10 +2634,14 @@ def commit_on_ref(top: Path, ref: str, parent: str, files: dict[str, str], messa
 
         g("read-tree", parent)
         for path, text in files.items():
+            if text is None:  # the file is deleted
+                g("update-index", "--force-remove", "--", path)
+                continue
             blob = g("hash-object", "-w", "--stdin", stdin=text)
             g("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
         sha = g("commit-tree", g("write-tree"), "-p", parent, stdin=message)
-    _git(top, "update-ref", ref, sha)
+    if ref:
+        _git(top, "update-ref", ref, sha)
     return sha
 
 
@@ -2931,6 +3003,27 @@ def _union_catalogue_into(ix: _ScratchIndex, ours: str, theirs: str, rel: str) -
     blob = ix.git("hash-object", "-w", "--stdin", stdin=json.dumps(doc, indent=2) + "\n")
     ix.set_entries({rel: ("100644", blob)}, [])
     return True
+
+
+REVIEWED = "Reviewed-by: bh-review "  # the trailer the one gate writes into a plan commit it admitted (decision 0005)
+AWAITING = "Awaiting-build: "  # the trailer of the program's merge of a build awaiting entry into a defect's base
+
+
+def foreign_commits(top: Path, tip: str) -> list[str]:
+    """The commits on an item's branch, from ``tip`` down its first parents to the default branch, that
+    the gate did not write: each must be an admitted plan commit or the program's merge of an awaiting
+    build (decision 0005, Single-Writer). Empty when the branch is the harness's alone."""
+    main = default_branch(top) or "HEAD"
+    out = []
+    for sha, body in (c.split("\x1f", 1) for c in _git(top, "log", "--first-parent", "--format=%H\x1f%B\x1e", f"{main}..{tip}").split("\x1e") if c.strip()):
+        if REVIEWED not in body and AWAITING not in body:
+            out.append(sha.strip())
+    return out
+
+
+def admitted(top: Path, plan: str) -> bool:
+    """Whether a plan commit passed the gate: read from the commit itself, never from a record."""
+    return REVIEWED in _git(top, "log", "-1", "--format=%B", plan)
 
 
 def plan_commit(top: Path, item: str) -> str:

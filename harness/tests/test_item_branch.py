@@ -25,11 +25,12 @@ def with_origin(repo, tmp_path):
     return bare
 
 
-def test_the_plan_commit_is_pushed_on_the_items_branch_and_main_stays_as_it_was(toy, tmp_path):  # noqa: F811
+def test_the_items_branch_is_pushed_and_deleted_and_main_stays_as_it_was(toy, tmp_path):  # noqa: F811
     bare = with_origin(toy, tmp_path)
     head = git(toy, "rev-parse", "HEAD")
     o = orch(toy)
-    sha = o.plan_commit("json-writer", {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
+    sha = bhcore.commit_on_ref(toy, REF, head, {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
+    o.share(REF)
     assert git(toy, "rev-parse", "HEAD") == head and not (toy / TEST).exists()  # main, index and tree untouched
     assert git(bare, "rev-parse", REF) == sha and not o.errors  # on the remote as soon as it exists
     assert bhcore.plan_commit(toy, "json-writer") == sha
@@ -38,8 +39,8 @@ def test_the_plan_commit_is_pushed_on_the_items_branch_and_main_stays_as_it_was(
 
 
 def test_a_commit_added_on_the_branch_is_never_taken_as_the_tests(toy):  # noqa: F811
-    o = orch(toy)
-    plan = o.plan_commit("json-writer", {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
+    head = git(toy, "rev-parse", "HEAD")
+    plan = bhcore.commit_on_ref(toy, REF, head, {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
     git(toy, "checkout", "-q", "bh/json-writer")
     (toy / TEST).write_text("def test_x():\n    assert True\n")  # someone weakens the test on the branch
     commit_all(toy, "make it pass", "tests")

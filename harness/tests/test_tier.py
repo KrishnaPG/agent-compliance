@@ -200,7 +200,7 @@ def test_a_docs_packet_whose_diff_touches_compose_is_replanned_not_refused(docs_
     )
     final = json.loads(git(docs_repo, "show", "HEAD:.brick-harness/packets/guide.json"))
     assert final["tier"] == "design-affecting"
-    planned = git(docs_repo, "log", "--format=%H", "--grep", "acceptance guide", "main").split()[-1]
+    planned = git(docs_repo, "log", "--format=%H", "--grep", "packet guide", "main").split()[-1]  # the packet enters main once its tests are admitted
     assert (
         json.loads(git(docs_repo, "show", f"{planned}:.brick-harness/packets/guide.json"))["tier"]
         == "mechanical"

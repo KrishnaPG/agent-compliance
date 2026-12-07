@@ -1,7 +1,7 @@
 ---
 name: harness-judge
 description: Judges the options of a decision record it did not write and recommends one, read only, as a fresh agent. Started headless by bh decide, never by hand.
-model: sonnet
+model: opus
 effort: high
 tools: Read, Grep, Glob, StructuredOutput
 ---

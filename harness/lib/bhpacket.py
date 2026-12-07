@@ -358,7 +358,7 @@ def test_roots(root: Path) -> list[str]:
 def paved_road(root: Path, cfg_data: dict[str, Any], protected: list[str]) -> dict[str, Any]:
     """The paved road, inferred from the project's standard files (P9); the config's
     ``paved_road`` overrides any part. Test paths are the project's test roots the builder may
-    write: a protected root (the default protects tests/) is left out."""
+    write (new tests are the builder's, decision 0004): a protected root is left out."""
     import bhcore
 
     roots = test_roots(root)
@@ -669,6 +669,7 @@ def launch_builder(
         "subtype": cli.get("subtype"),  # the CLI's own outcome (success, error_max_turns, error_max_budget_usd...)
         "num_turns": cli.get("num_turns"),
         "tree_changed": after != before,  # false: the round was a no-op, recorded as a fact
+        "plan": bhcore.plan_commit(root, item) or base,  # the plan commit the round was built on: rounds count per plan
         # the builder's own last message, kept for audit (a round is explained from its record, not a guess)
         "result": str(cli.get("result") or "")[-4000:],
         "cost_usd": float(cli.get("total_cost_usd") or 0),

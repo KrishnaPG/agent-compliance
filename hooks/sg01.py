@@ -10,8 +10,10 @@ and reports a change to them as tampering. The builder meets this hook first and
 import json
 import os
 import sys
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _common as c
+
 data = c.load_input()
 root = c.project_dir(data)
 path = c.target_path(data, root)
@@ -19,7 +21,7 @@ if not c.is_builder(data) or not path:
     c.emit()
 if c.outside(root, path):
     reason = c.outside_pre(path)
-elif c.inside(path, c.acceptance_globs(root)):
+elif c.owner(root, path, (root / path).exists()) != "builder":  # the test author's or nobody's (decision 0005)
     reason = c.sg01_pre(path)
 else:
     c.emit()

@@ -182,9 +182,17 @@ def planned_defect(toy):
 def spec_for(fake, reviews, builds):
     fake.spec(
         outputs_by_item={"harness-test-author": STRICT},
-        outputs_seq={"harness-reviewer": [{"findings": f} for f in reviews]},
+        outputs={"harness-reviewer": {"findings": []}},  # every other item's tests review admits its tests
+        # json-writer's first review is its tests' gate, which admits them; then one reply per build review
+        rounds_by_item={"harness-reviewer": {"json-writer": [{"output": {"findings": f}} for f in [[], *reviews]]}},
         files_seq={"harness-builder": [{"src/json_writer.py": b} for b in builds]},
     )
+
+
+def build_reviews(fk):
+    """The reviewer's inputs for json-writer's builds (the gate's reviews of each item's tests left out)."""
+    ins = [json.loads(open(c["stdin"].split("Input file (read it first; it names every other path): ")[1].split()[0]).read()) for c in fk.calls() if c["agent"] == "harness-reviewer"]
+    return [i for i in ins if i.get("item") == "json-writer" and all(t["domain"] != "acceptance-tests" for t in i["triggers"])]
 
 
 MAJOR = {"summary": "a secret compared with == -> call hmac.compare_digest . prevent: use the owner's verify", "rule": "secrets", "severity": "S2", "evidence": "trigger", "where": "src/json_writer.py:3"}
@@ -197,20 +205,19 @@ def test_a_major_finding_goes_back_to_the_same_builder_then_merges(toy, fake):
     res = run(o.run())
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     jw = [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
-    assert jw == ["test_author", "red_run", "builder", "measurer", "review", "builder", "measurer", "review", "merge"]
+    assert jw == ["test_author", "red_run", "review", "builder", "measurer", "review", "builder", "measurer", "review", "merge"]
     builders = [c for c in fake.calls() if c["agent"] == "harness-builder"]
     assert len({c["cwd"] for c in builders}) == 1  # the same clone, the same builder's work
     assert builders[0]["stdin"] == bhpacket.LAUNCH_PROMPT
     assert "[secrets] a secret compared with == -> call hmac.compare_digest" in builders[1]["stdin"]
-    review = [c for c in fake.calls() if c["agent"] == "harness-reviewer"][0]
-    inp = json.loads(open(review["stdin"].split("Input file (read it first; it names every other path): ")[1].split()[0]).read())
+    inp = build_reviews(fake)[0]
     assert inp["triggers"] == [
         {"domain": "secrets", "detail": "src/json_writer.py: ruff S105 finding changed"},
         {"domain": "duplication", "detail": "the item is design-affecting"},
     ]
     assert inp["diff"].startswith("git diff ") and inp["packet_sha256"] == bhpacket.custody_digest(toy, "json-writer")
     sarifs = sorted((o.out / "json-writer").glob("review-*.sarif"))
-    assert len(sarifs) == 2
+    assert len(sarifs) == 3  # the tests review, then the two reviews of the build
     log = git(toy, "log", "--format=%s", "main").splitlines()
     merge = next(i for i, m in enumerate(log) if m.startswith("brick-harness: merge json-writer"))
     assert log.index("brick-harness: review json-writer") > merge  # newest first: recorded before the merge
@@ -225,7 +232,7 @@ def test_findings_left_at_the_round_limit_never_change_met(toy, fake):
     res = run(o.run())
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     assert len([c for c in fake.calls() if c["agent"] == "harness-builder"]) == 1
-    (sarif,) = (o.out / "json-writer").glob("review-*.sarif")
+    (sarif,) = [p for p in (o.out / "json-writer").glob("review-*.sarif") if json.loads(p.read_text())["runs"][0]["results"]]  # the tests review found nothing
     assert json.loads(sarif.read_text())["runs"][0]["results"][0]["level"] == "error"
     gaps = json.loads(o.cfg.file("gaps").read_text())["gaps"]
     assert any("hmac.compare_digest" in json.dumps(g) for g in gaps)  # recorded where findings live
@@ -236,12 +243,10 @@ def test_findings_left_at_the_round_limit_never_change_met(toy, fake):
 def test_a_new_feature_whose_diff_triggers_no_domain_still_gets_the_duplication_review(toy, fake):
     """json-writer is new behaviour, which no fact proves mechanical, so it is design-affecting
     (R6, section 6.1): the reviewer runs once, for the duplication check alone."""
-    spec_for(fake, [[]], [JSON_WRITER])
+    spec_for(fake, [[]], [JSON_WRITER])  # the duplication review
     res = run(orch(toy).run())
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
-    reviews = [c for c in fake.calls() if c["agent"] == "harness-reviewer"]
-    assert len(reviews) == 1
-    inp = json.loads(open(reviews[0]["stdin"].split("Input file (read it first; it names every other path): ")[1].split()[0]).read())
+    (inp,) = build_reviews(fake)
     assert inp["triggers"] == [{"domain": "duplication", "detail": "the item is design-affecting"}]
 
 
@@ -255,7 +260,7 @@ def test_a_later_round_that_misses_never_undoes_the_met_build(toy, fake):
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     assert not (toy / "src" / "json_writer.py").exists()  # the met build is not on main
     assert planned_defect(toy) and "not_admitted" in [f["kind"] for r in res["phases"]["rounds"] for f in r["facts"]]
-    assert [j.get("job") for j in res["jobs"] if j.get("item") == "json-writer" and j.get("job") == "review"] == ["review"]
+    assert [j.get("job") for j in res["jobs"] if j.get("item") == "json-writer" and j.get("job") == "review"] == ["review", "review"]  # the tests review, then the build's
 
 
 def test_a_measurer_miss_goes_back_with_only_the_missed_checks(toy, fake):

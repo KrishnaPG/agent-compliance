@@ -1,0 +1,93 @@
+"""Decision 0005: one answer to who may change which path, one test identity, admission read from git.
+The paths are shaped like fr8x's (bare-module JUnit
+names under a Bazel suite, a narrowed ``protected``, Go and TypeScript tests)."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+LIB = Path(__file__).resolve().parents[1] / "lib"
+PLUGIN = LIB.parents[1]
+sys.path.insert(0, str(LIB))
+
+import bhcore  # noqa: E402
+import bhpaths  # noqa: E402
+from junitparser import TestCase  # noqa: E402
+from test_toy import commit_all, git, toy  # noqa: E402, F401
+
+PROTECTED = ["tests/layout/test_gate_*", "db/auction/tests/test_gate_*", "tests/e2e/s1/gates/*"]  # fr8x's narrowed list
+ACCEPT = ["tests/acceptance/test_gh_179.py"]
+
+
+def owner(path, status="M"):
+    return bhpaths.owner_of(path, status, PROTECTED, ACCEPT, bhpaths.DEFAULT_EXISTING_TESTS)
+
+
+def test_one_owner_for_every_path_of_an_fr8x_shaped_project():
+    assert owner("src/latest_report.py") == "builder"  # a name with test_ inside is no test
+    assert owner("db/auction/deploy/placement.sql") == "builder"
+    assert owner("db/auction/tests/test_hosted_agent.py") == "test-author"  # an existing test, changed
+    assert owner("db/auction/tests/test_hosted_agent.py", "D") == "test-author"
+    assert owner("db/auction/tests/test_new_unit.py", "A") == "builder"  # a test the build adds (TDD)
+    assert owner("tests/acceptance/test_gh_179.py", "A") == "test-author"  # the item's acceptance file, always
+    assert owner("apps/live-callout/tests/authorizer_test.go") == "test-author"
+    assert owner("apps/web/src/core/shapes.test.ts") == "test-author"
+    assert owner("db/auction/tests/test_gate_roles.py") == "nobody"
+    assert owner(".brick-harness/packets/gh-179.json") == "nobody"
+
+
+def test_the_hook_refuses_a_builders_edit_of_an_existing_test_with_the_standard_library_only(tmp_path):
+    root = tmp_path / "clone"
+    (root / ".brick-harness" / "packets").mkdir(parents=True)
+    (root / ".brick-harness" / "config.json").write_text(json.dumps({"protected": PROTECTED}))
+    (root / ".brick-harness" / "packets" / "gh-179.json").write_text(json.dumps({"id": "gh-179", "verifier": {"acceptance_paths": ACCEPT}}))
+    existing = root / "db/auction/tests/test_hosted_agent.py"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("def test_a():\n    assert 1\n")
+
+    def hook(path):
+        ev = {"agent_type": "builder", "tool_name": "Edit", "tool_input": {"file_path": str(root / path)}, "cwd": str(root)}
+        p = subprocess.run([sys.executable, "-I", str(PLUGIN / "hooks" / "sg01.py")], input=json.dumps(ev), capture_output=True, text=True, cwd=root)
+        assert p.returncode == 0 and "ModuleNotFoundError" not in p.stderr, p.stderr
+        return json.loads(p.stdout)
+
+    assert hook("db/auction/tests/test_hosted_agent.py")["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "hookSpecificOutput" not in hook("db/auction/tests/test_new_unit.py")  # a new test is the builder's
+    assert "hookSpecificOutput" not in hook("src/latest_report.py")
+
+
+def test_one_resolver_names_a_claimed_file_and_its_bare_module_case():
+    files = ["tests/acceptance/test_gh_179.py", "db/auction/tests/test_hosted_agent.py", "tests/other/test_hosted_agent.py"]
+    case = TestCase("test_gh_179_AC1_x", classname="test_gh_179")  # pytest rooted at the test's folder
+    assert bhcore.resolve_test("tests/acceptance/test_gh_179.py::test_gh_179_AC1_x", [case], files) == ("tests/acceptance/test_gh_179.py", ("test_gh_179", "test_gh_179_AC1_x"))
+    assert bhcore.resolve_test("test_gh_179::test_gh_179_AC1_x", [case], files)[0] == "tests/acceptance/test_gh_179.py"
+    assert bhcore.resolve_test("test_hosted_agent::test_a", [], files) == ("", None)  # two files: named by none
+    assert bhcore._in_acceptance_files(case, ACCEPT)
+
+
+def test_admission_is_read_from_the_plan_commit_itself(toy):  # noqa: F811
+    head = git(toy, "rev-parse", "HEAD")
+    plain = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x")
+    assert not bhcore.admitted(toy, plain)
+    reviewed = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, f"brick-harness: acceptance x\n\nPacket: x@d\n{bhcore.REVIEWED}abc")
+    assert bhcore.admitted(toy, reviewed) and bhcore.plan_commit(toy, "x") == reviewed
+
+
+def test_a_reused_workspace_keeps_its_dependencies_only_while_they_match_their_seal(toy):  # noqa: F811
+    def claim():
+        return bhcore.workspace(toy, "HEAD")
+
+    with claim() as (_, co):
+        lib = co / ".venv" / "lib" / "dep.py"
+        lib.parent.mkdir(parents=True)
+        lib.write_text("X = 1\n")
+        (lib.parent / "__pycache__").mkdir()
+        bhcore.seal_kept(co)  # what the install step does once it has run
+    with claim() as (_, co):
+        assert (co / ".venv/lib/dep.py").read_text() == "X = 1\n"  # sealed and unchanged: reused warm
+        assert not (co / ".venv/lib/__pycache__").exists()  # no compiled file outlives its measurement
+        bhcore.seal_kept(co)
+        (co / ".venv/lib/dep.py").write_text("X = 2\n")  # the measured code changes a dependency
+    with claim() as (_, co):
+        assert not (co / ".venv").exists()  # changed since its seal: a cold install, never a wrong verdict

@@ -11,6 +11,7 @@ program runs the test alone, and json-writer's author corrects it.
 import json
 
 from test_bhorch import ACCEPT, fake, orch, run  # noqa: F401  (fake is a fixture)
+from test_existing_tests import guard_only_scripts
 from test_toy import ROOT, commit_all, git
 
 TOY = ROOT / "examples" / "toy"
@@ -52,8 +53,9 @@ LEAKY_ID = "tests/acceptance/test_json_writer.py::test_json_writer_AC1_counts_wr
 OWN_ID = "tests/acceptance/test_csv2json.py::test_csv2json_AC1_indents"
 
 
-def answer(item, code):
-    return {"output": {"acceptance": ACCEPT[item]["acceptance"], "test_code": code}}
+def answer(item, code, verdict="correct"):
+    decision = {"verdict": verdict, "passage": "PLAN.md:5", "reason": "as the spec says"}
+    return {"output": {"acceptance": ACCEPT[item]["acceptance"], "test_code": code, "decision": decision}}
 
 
 def spec(fake, json_writer_tests, csv2json_rounds):  # noqa: F811
@@ -82,13 +84,15 @@ def inputs(toy, item):
 
 
 def test_a_confirmed_test_defect_goes_to_its_author_and_the_item_ends_met(toy, fake):  # noqa: F811
+    guard_only_scripts(toy)  # json-writer's test is its author's to correct, not nobody's (a protected tests/)
+    commit_all(toy, "the toy's tests are their authors'")
     claim = {"test_defects": [{"test": LEAKY_ID, "evidence": "passes alone, fails after test_csv2json ran"}]}
     built = {"src/csv2json.py": CSV2JSON}
     spec(fake, [LEAKY, OWNED], [{"files": built, "output": claim}, {"files": built}])
     res = run(orch(toy).run(skip=["harvest"]))
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"csv-reader": "met", "json-writer": "met", "csv2json": "met"}
     c2j = roles(res, "csv2json")
-    assert c2j[:6] == ["test_author", "red_run", "builder", "measurer", "test_defect", "red_run"]
+    assert c2j[:8] == ["test_author", "red_run", "reviewer", "builder", "measurer", "red_run", "reviewer", "test_defect"]
     assert c2j.count("builder") == 2 and c2j[-1] == "merge"  # rebuilt on the corrected tests, then merged
     fixes = [i for i in inputs(toy, "json-writer") if i.get("feedback")]
     assert len(fixes) == 1 and "passes alone and fails in the suite" in json.dumps(fixes[0]["feedback"])
@@ -100,18 +104,30 @@ def test_a_confirmed_test_defect_goes_to_its_author_and_the_item_ends_met(toy, f
     assert res["status"]["all_met"], res["status"]  # json-writer, stale after its tests changed, settles too
 
 
-def test_a_false_test_defect_claim_is_refused_taught_and_costs_its_round(toy, fake):  # noqa: F811
+def test_a_false_test_defect_claim_is_refused_by_its_author_and_costs_its_round(toy, fake):  # noqa: F811
+    """The program never judges a claim: it goes to the test's author, who keeps a right test; the
+    claim is then refused (the author's decision) and the round stays spent."""
     claim = {"test_defects": [{"test": OWN_ID, "evidence": "the expected text looks wrong"}]}
-    spec(fake, [OWNED], [{"files": {}, "output": claim}, {"files": {"src/csv2json.py": CSV2JSON}}])
+    fake.spec(
+        rounds_by_item={
+            "harness-test-author": {
+                "csv-reader": [{"output": ACCEPT["csv-reader"]}],
+                "json-writer": [answer("json-writer", OWNED)],
+                "csv2json": [answer("csv2json", PRETTY), answer("csv2json", PRETTY, "keep")],  # the author keeps it
+            },
+            "harness-builder": {
+                "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
+                "csv2json": [{"files": {}, "output": claim}, {"files": {"src/csv2json.py": CSV2JSON}}],
+            },
+        }
+    )
     res = run(orch(toy).run(skip=["harvest"]))
     rnd = next(r for r in res["phases"]["rounds"] if r["item"] == "csv2json")
     assert rnd["status"] == "met"
     c2j = roles(res, "csv2json")
-    assert c2j[:5] == ["test_author", "red_run", "builder", "measurer", "test_defect"]
-    assert c2j.count("test_author") == 1 and len(inputs(toy, "json-writer")) == 1  # nobody's tests went back
-    builder_prompts = [c["stdin"] for c in fake.calls() if c["agent"] == "harness-builder" and "csv2json" in c["cwd"]]
-    second = builder_prompts[1]
-    assert "failed alone" in second and "the build is wrong, not the test" in second and "-> make it pass" in second
+    assert c2j[:5] == ["test_author", "red_run", "reviewer", "builder", "measurer"] and c2j.count("test_author") == 2  # the claim went to its author
+    report = (toy / ".brick-harness" / "run-report.txt").read_text()
+    assert f"test_defect_refused: csv2json: {OWN_ID}" in report  # the claimed test named by its file (one resolver)
     rounds = [j["round"] for j in res["jobs"] if j.get("role") == "builder" and j.get("item") == "csv2json"]
     assert rounds == [1, 2]  # the refused claim spent round 1
 
@@ -149,7 +165,7 @@ def unpassable_spec(fake, csv2json_tests, first_build):  # noqa: F811
             "harness-test-author": {
                 "csv-reader": [{"output": ACCEPT["csv-reader"]}],
                 "json-writer": [answer("json-writer", OWNED)],
-                "csv2json": [answer("csv2json", c) for c in csv2json_tests],
+                "csv2json": [answer("csv2json", c, "correct" if k and c != csv2json_tests[k - 1] else "keep") for k, c in enumerate(csv2json_tests)],
             },
             "harness-builder": {
                 "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
@@ -175,7 +191,7 @@ def test_a_test_its_author_keeps_is_refused_and_the_round_is_spent(toy, fake):  
     unpassable_spec(fake, [PRETTY, PRETTY], {})  # the test was right and the first round built nothing
     res = run(orch(toy).run(skip=["harvest"]))
     report = (toy / ".brick-harness" / "run-report.txt").read_text()
-    assert "test_defect_refused: csv2json: tests.acceptance.test_csv2json::test_csv2json_AC1_indents" in report
+    assert f"test_defect_refused: csv2json: {OWN_ID}" in report  # the claimed test named by its file (one resolver)
     rounds = [j["round"] for j in res["jobs"] if j.get("role") == "builder" and j.get("item") == "csv2json"]
     assert rounds == [1, 2]  # the refused claim spent round 1; round 2 built it
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"

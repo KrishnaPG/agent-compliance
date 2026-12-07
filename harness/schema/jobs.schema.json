@@ -281,6 +281,17 @@
           "type": "string",
           "minLength": 1,
           "description": "the complete acceptance test file in the project's own framework; the program writes it at verifier.acceptance_paths[0]"
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verdict", "passage", "reason"],
+          "description": "on a builder's claim: the author's decision and its ground in the spec, returned to the builder whole",
+          "properties": {
+            "verdict": {"enum": ["keep", "correct"]},
+            "passage": {"type": "string", "minLength": 1, "description": "the spec passage (file:line) the decision rests on"},
+            "reason": {"type": "string", "minLength": 1, "description": "what the passage requires, and why the test does or does not check it"}
+          }
         }
       }
     },

@@ -48,6 +48,8 @@ harvest, measure.
 
 **A test the builder believes wrong goes to its author.** A builder ends its round with `test_defects`: `kind` `isolation` (it passes alone and fails in the suite; the program runs it alone to check) or `unpassable` (no build that meets its criterion can pass it, with evidence naming the code it reads). Either goes, with the builder's evidence whole, to the test's author, who corrects the test on the item's branch or returns it unchanged; a kept test refuses the claim and the round is spent. The builder's last message is kept in its job record (`result`), so a round is explained from its record.
 
+**Existing tests are their author's (decision 0004).** A build may add tests; a build that changes or deletes an existing test (`existing_tests`, default the common test folders and names) is tampered, and the builder is told why. When the goal contradicts an existing test, the builder claims it as `<file>::<name>` and the item's test author corrects it on the item's branch.
+
 **One item: `bh run --item ID`** builds only that queued item through the whole flow (test author, builder, measurer, review, merge); gaps, plan and harvest wait.
 
 **Acceptance tests live on the item's branch (decision 0003).** The program commits the test author's file on the item's branch `bh/<item>` (`bhpacket.PLAN_REF`) and pushes it to `origin` at once, never on main; the plan commit is read by its subject (`bhcore.plan_commit`), never as the branch tip; the red run, the builder's clone and every diff of the build start at that plan commit. The merge brings the tests and the code that makes them pass to main together, so main stays green.

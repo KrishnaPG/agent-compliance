@@ -1,7 +1,7 @@
 ---
 name: harness-reviewer
 description: Reviews the whole diff of a measured item, read only, as a fresh reader who did not build it, against the rule lines its packet gave the builder plus those its diff's facts add, and the domains the program found triggered (secrets, grants, a declared owner or path, duplication, a defect fix's root cause); returns findings. Started headless by the harness orchestrator or by bh review, never by hand.
-model: sonnet
+model: opus
 effort: medium
 tools: Read, Grep, Glob, Bash, StructuredOutput
 ---

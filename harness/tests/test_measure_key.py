@@ -20,8 +20,8 @@ def _head(top: Path, path: str, text: str) -> str:
 
 
 def test_a_changed_plan_file_changes_the_key_for_the_same_ref(tmp_path):
-    sha = _head(tmp_path, "tests/test_a.py", "def test_a():\n    assert True\n")
-    other_plan = _head(tmp_path, "tests/test_a.py", "def test_a():\n    assert 1 == 1\n")
+    sha = _head(tmp_path, "conftest.py", "X = 1\n")  # a protected plan file (the default list)
+    other_plan = _head(tmp_path, "conftest.py", "X = 2\n")
     assert bhcore._measure_key(tmp_path, sha, sha, CFG, None) != bhcore._measure_key(tmp_path, other_plan, sha, CFG, None)
 
 

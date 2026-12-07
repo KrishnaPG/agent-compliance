@@ -43,7 +43,7 @@ def test_qbc_118_an_open_s2_after_its_rounds_is_met_but_not_merged_and_its_slice
     res = run(o.run())
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"  # findings never change met
     jw = [j.get("job") for j in res["jobs"] if j.get("item") == "json-writer" and j.get("job") == "review"]
-    assert len(jw) == 2  # one requested-changes round (limits.review_rounds 1), then the entry check
+    assert len(jw) == 3  # the tests' gate, one requested-changes round (limits.review_rounds 1), then the entry check
     assert not _merged(toy, "json-writer")
     (fact,) = _facts(res, "not_admitted")
     assert fact["message"].startswith("[main-entry] ") and " -> " in fact["message"] and "QBC-91" in fact["detail"]
@@ -88,7 +88,13 @@ def test_qbc_118_a_second_run_queues_the_defect_fix_and_the_parent_enters_main_w
     first = [JSON_WRITER, JSON_WRITER + "\n# second round\n"]  # the calls so far, in the fake's one log
     fake.spec(
         outputs_by_item={"harness-test-author": STRICT},
-        outputs_seq={"harness-reviewer": [{"findings": [MAJOR]}, {"findings": [MAJOR]}, row, row, {"findings": []}]},
+        outputs={"harness-reviewer": {"findings": []}},
+        rounds_by_item={  # json-writer: its tests' gate, then two reviews; the defect: its row, then its gate admits it
+            "harness-reviewer": {
+                "json-writer": [{"output": {"findings": f}} for f in ([], [MAJOR], [MAJOR])],
+                d["id"]: [{"output": row}, {"output": row}, {"output": {"findings": []}}],  # the first run asked for its row too
+            }
+        },
         files_seq={"harness-builder": [{"src/json_writer.py": b} for b in [*first, FIXED]]},
     )
     o = orch(toy)
@@ -97,7 +103,7 @@ def test_qbc_118_a_second_run_queues_the_defect_fix_and_the_parent_enters_main_w
     assert rounds["json-writer"]["status"] == "met" and not _facts(res, "stuck")
     assert any(f["kind"] == "awaiting_entry" for f in rounds["json-writer"]["facts"])
     jobs = [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == d["id"]]
-    assert jobs[:4] == ["regression_row", "red_run", "builder", "measurer"], jobs
+    assert jobs[:4] == ["regression_row", "red_run", "review", "builder"], jobs  # the row passes the tests' gate first
     assert rounds[d["id"]]["status"] == "met" and _merged(toy, d["id"])
     assert (toy / "src" / "json_writer.py").read_text() == FIXED  # the parent's build and its fix, on main
     at_head = {b["id"]: b["status"] for b in o.state()["bricks"]}

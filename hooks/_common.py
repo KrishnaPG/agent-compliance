@@ -2,7 +2,6 @@
 
 Hooks only enforce order and give one capped line (QBC-43); they match no code patterns (QBC-44).
 """
-import fnmatch
 import hashlib
 import json
 import os
@@ -42,10 +41,6 @@ def outside_pre(path: str) -> str:
     )
 
 
-SG01_NOTE = (
-    "[SG-01] SG-01 note: read-only file system, tests are protected -> ask the orchestrator to change them; "
-    "do not write into tests/, tests sit in protected paths . docs/spec/packet-standards.md"
-)
 H2_DEFAULT_CHARS = 200  # d9 moves this into the one limits table (limits.h2_chars)
 
 
@@ -120,8 +115,27 @@ def outside(root: Path, path: str) -> bool:
     return not full.is_relative_to(root.resolve())
 
 
+def _paths():
+    """The harness's one path matcher and ownership rule (harness/lib/bhpaths.py, standard library only)."""
+    lib = str(Path(__file__).resolve().parents[1] / "harness" / "lib")
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import bhpaths
+
+    return bhpaths
+
+
 def inside(path: str, globs: list) -> bool:
-    return any(fnmatch.fnmatch(path, g) or path == g.rstrip("/*") for g in globs)
+    return _paths().matches(path, globs)
+
+
+def owner(root: Path, path: str, exists: bool) -> str:
+    """Who may change ``path`` in this build (decision 0005): the config's protected and existing-test
+    lists (their defaults when unset) and the packet's acceptance paths."""
+    b = _paths()
+    cfg = root / ".brick-harness" / "config.json"
+    data = json.loads(cfg.read_bytes()) if cfg.is_file() else {}
+    return b.owner_of(path, "M" if exists else "A", data.get("protected") or b.DEFAULT_PROTECTED, acceptance_globs(root), data.get("existing_tests", b.DEFAULT_EXISTING_TESTS))
 
 
 def h2_chars(root: Path) -> int:

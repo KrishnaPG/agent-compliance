@@ -67,8 +67,8 @@ import bhcore
 import bhinfer
 import bhintake
 import bhpacket
-import bhrules
 import bhreview
+import bhrules
 import bhtracker
 from bhcore import Config, HarnessError
 
@@ -97,7 +97,7 @@ ROLE = {  # job -> jobs[*].role
 READ_ONLY_BASH = ["Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(bh rule:*)"]  # bh rule: a rule in full (QBC-105 iii)
 REMEASURE = ("unmeasured", "stale", "conflict", "met-uncommitted")  # no current measurement
 DEFAULT_JOB_USD = 2.0
-MISSED = ("red", "red_by_error")  # the measurer facts of a missed check
+MISSED = ("red", "red_by_error", "tampered")  # the measurer facts of a missed check; tampering teaches too (P5)
 SETUP_COMMIT = (  # Conventional Commits 1.0.0: build = build system and dev dependencies
     "build(setup): add the files the harness setup wrote\n\n"
     "The owner-approved standard files (presets, hooks, CODEOWNERS) and the harness config; "
@@ -1138,7 +1138,7 @@ class Orchestrator:
         branch merges into main as it is, so its tests guard main from now on, then HEAD is measured."""
         root = self.top
         ref = bhpacket.PLAN_REF.format(item=item)
-        plan = bhcore.plan_commit(root, item)  # the plan commit, never whatever else the branch holds
+        plan = bhcore.plan_commit(root, item)  # the admitted plan commit (the gate's), never whatever else the branch holds
         if not self.dry and plan:
             _, conflicts = bhcore.merge_refs(self.cfg, root, [{"item": item, "ref": plan}])
             if conflicts:
@@ -1165,23 +1165,130 @@ class Orchestrator:
         p = git(self.top, "show", f"{plan}:{path}", check=False) if plan else None
         return p.stdout if p is not None and p.returncode == 0 else None
 
-    def plan_commit(self, item: str, files: dict[str, str], message: str) -> str:
-        """Commit ``files`` on the item's branch (``bhpacket.PLAN_REF``, ``bh/<item>``): on its tip when it
-        has one, else on HEAD (with an awaiting parent build merged in, ``on_awaiting``), then push the
-        branch (GitHub flow: the test author's work is on the remote as soon as it exists). Main, the
-        index and the working tree stay as they are."""
-        if self.dry:
-            return ""
-        root = self.top
+    def spec_of(self, packet: dict[str, Any]) -> list[dict[str, Any]]:
+        """Each criterion with the spec passages it traces to (the packet's cited passages), the anchor a
+        test author and a reviewer judge a test by, before any builder's words."""
+        passages = (packet.get("constraints") or {}).get("decisions") or []
+
+        def cited(trace: str) -> list[str]:
+            f, _, line = trace.partition(":")
+            out = []
+            for d in passages:
+                pf, _, rng = str(d.get("id", "")).partition(":")
+                a, _, b = rng.partition("-")
+                if pf == f and (not line.isdigit() or not a.isdigit() or int(a) <= int(line) <= int(b or a)):
+                    out.append(f"{d['id']}: {str(d.get('text', ''))[:1500]}")
+            return out
+
+        return [
+            {"criterion": a["id"], "scenario": a.get("scenario", ""), "traces_to": a.get("traces_to", []), "spec": [t for tr in a.get("traces_to", []) for t in cited(str(tr))]}
+            for a in packet.get("acceptance", [])
+        ]
+
+    def governing(self, packet: dict[str, Any], path: str) -> dict[str, Any]:
+        """The packet a test is judged by: the one whose acceptance file ``path`` is (a test is settled
+        against the specification it was written for, ATDD), else the item's own (an existing test the
+        item's goal contradicts, decision 0004)."""
+        if path == bhpacket.acceptance_file(packet):
+            return packet
+        for i in self.held():
+            p, _ = bhpacket.load_packet(self.top, i)
+            if p.get("verifier", {}).get("acceptance_paths") and bhpacket.acceptance_file(p) == path:
+                return p
+        return packet
+
+    def tests_review_rules(self, packet: dict[str, Any], what: str) -> list[dict[str, str]]:
+        """The rule a fresh reviewer judges an item's tests by: the spec passages of each criterion,
+        never the code under test."""
+        spec = json.dumps(self.spec_of(packet), ensure_ascii=False)[:6000]
+        return [{"id": "tests-match-spec", "message": f"{what} The criteria and their tests are one specification, judged together (ATDD). Each criterion states a requirement its spec passages make, the criteria together cover what the passages require for the item's goal, and none asks for what they do not; each test checks exactly its criterion, sets up every state its assertions read, and can pass for an implementation that meets the spec. A missing, wrong or untraceable criterion, or a test that cannot pass, checks less than its criterion or was loosened, is S2. Criteria and their spec: {spec}"}]
+
+    def rounds_left(self, item: str, digest: str, budget: int) -> int:
+        """The builder rounds left on the item's current plan commit (a retry budget per attempt identity,
+        SRE): each builder record names the plan commit it ran on; a corrected test is a new plan commit
+        with its own budget. A record that names none ran on a plan that no longer exists."""
+        plan = bhcore.plan_commit(self.top, item)
+        return budget - sum(1 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest and j.get("plan") == plan)
+
+    async def review_tests(self, packet: dict[str, Any], base: str, sha: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None) -> tuple[list[str], str]:
+        """A fresh reviewer judges a change to the item's tests (``base..sha``) against the spec passages
+        its criteria trace to (P6; static testing, ISO/IEC/IEEE 29119). Returns the blocking findings
+        (empty when admitted) and the review's digest."""
+        review = {"id": packet["id"], "kind": "slice", "verifier": {"rules": self.tests_review_rules(judge_by or packet, "The diff writes or corrects tests of the item.")}, "constraints": {}}
+        digest = hashlib.sha256(json.dumps(review, sort_keys=True).encode()).hexdigest()
+        forced = [{"domain": "acceptance-tests", "detail": "the item's tests, judged against their spec before any build uses them"}]
+        log = await self.review_diff(review, digest, base, sha, "design-affecting", facts, record=False, forced=forced)
+        adm = bhreview.admission(log)
+        if log is None or (not adm["admitted"] and not adm["blocking"]):
+            return ["the review of the tests did not run"], digest
+        return ([] if adm["admitted"] else adm["blocking"]), digest
+
+    async def commit_tests(
+        self, packet: dict[str, Any], digest: str, files: dict[str, str], subject: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """The one gate every change to an item's tests passes (decision 0005), whoever asked for it (the
+        first authoring, a review's finding, a builder's claim): (1) every file must be the test author's
+        (``bhcore.owner_of``); (2) the candidate commit is made off the item's branch; (3) the red run
+        measures it as its own plan; (4) a fresh reviewer judges its diff against the spec; (5) only then
+        is it published as the branch's plan commit, its review's verdict written in it
+        (``Reviewed-by``), and pushed. ``judge_by`` is the packet whose spec the tests are judged by
+        (``governing``), the item's own by default. ``red``: the item's tests must still fail at the
+        candidate (a correction, red first, TDD), so a correction that passes with no build is refused. Returns the author's feedback (empty when admitted) and whether
+        every criterion already passes at it (built before)."""
+        root, item = self.top, packet["id"]
+        accept = packet.get("verifier", {}).get("acceptance_paths") or [bhpacket.acceptance_file(packet)]
+        foreign = [p for p in files if bhcore.owner_of(self.cfg, accept, p) != "test-author"]
+        if foreign:
+            return [{"id": p, "error": f"{p} is not a test this gate may change (decision 0005): only the item's acceptance files and existing tests"} for p in foreign], False
         ref = bhpacket.PLAN_REF.format(item=item)
         tip = git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip()
         if not tip or git(root, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode == 0:
-            # a new branch, or one already merged: on HEAD, with the build a defect fixes when it awaits
-            # entry (its parent's tests are on that build, not on main)
-            tip = self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)
-        sha = bhcore.commit_on_ref(root, ref, tip, files, message)
+            tip = self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)  # a defect's tests sit on the build they fix
+        else:
+            foreign_commits = bhcore.foreign_commits(root, tip)
+            if foreign_commits:  # the branch's one writer is this gate (Single-Writer): nothing else is built on
+                return [{"id": ref, "error": f"{ref} holds commits the gate did not write ({', '.join(c[:12] for c in foreign_commits[:3])}) -> move them to a branch of their own; the item's branch is the harness's . decision 0005"}], False
+        trailer = f"Packet: {bhpacket.trailer(packet, digest)}"
+        cand = bhcore.commit_on_ref(root, None, tip, files, f"{subject}\n\n{trailer}")
+        feedback, met = self.red_on_branch(packet, facts, at=cand)
+        if not feedback and met and red:  # passes with no build: it no longer checks the item's change
+            feedback = [{"id": p, "error": f"the corrected {p} lets every criterion of {item} pass with no build -> keep each criterion's check; correct only what the spec passage says is wrong"} for p in files]
+        if feedback:
+            return feedback, False
+        blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by)
+        if blocking:
+            return [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking], False
+        tree = git(root, "rev-parse", f"{cand}^{{tree}}").stdout.strip()
+        final = git(root, "commit-tree", tree, "-p", tip, "-m", f"{subject}\n\n{trailer}\n{bhcore.REVIEWED}{rdig}").stdout.strip()
+        git(root, "update-ref", ref, final)
         self.share(ref)
-        return sha
+        return [], met
+
+    def carry_build(self, item: str) -> str:
+        """The base of the next round: the item's plan commit with the builder's own work from its last
+        build carried in, so a round continues the work (Git's "update the branch from its base"). What is
+        carried is decided by the one ownership rule (decision 0005): only the build's changes to the
+        builder's paths; the test author's and protected paths stay as the plan has them. The plan commit
+        alone when there is no unmerged build or the two conflict."""
+        root = self.top
+        plan = self.plan_tip(item)
+        built = git(root, "rev-parse", "-q", "--verify", bhpacket.BUILD_REF.format(item=item), check=False).stdout.strip()
+        if not built or git(root, "merge-base", "--is-ancestor", built, plan, check=False).returncode == 0:
+            return plan
+        packet, _ = bhpacket.load_packet(root, item)
+        accept = packet.get("verifier", {}).get("acceptance_paths") or [bhpacket.acceptance_file(packet)]
+        since = git(root, "merge-base", plan, built).stdout.strip()
+        own = {}  # the builder's changes since the base its build started from
+        for ln in git(root, "diff", "--name-status", "--no-renames", since, built).stdout.splitlines():
+            st, _, path = ln.partition("\t")
+            if bhcore.owner_of(self.cfg, accept, path, st) == "builder":
+                own[path] = None if st.startswith("D") else git(root, "show", f"{built}:{path}").stdout
+        if not own:
+            return plan
+        # the builder's work, so it carries the packet's trailer as every build commit does: a round that adds
+        # nothing over it is measured as this item's build (bhbuilder.commit_message)
+        digest = bhpacket.custody_digest(root, item) or ""
+        return bhcore.commit_on_ref(root, None, plan, own, f"feat({item}): the last build carried onto its plan\n\nPacket: {bhpacket.trailer(packet, digest)}\n")
 
     def share(self, ref: str, delete: bool = False) -> None:
         """Push the item's branch to ``origin``, or delete it there once merged (GitHub flow); a project
@@ -1230,87 +1337,64 @@ class Orchestrator:
             facts += self.defect_misses(item)
         job = "regression_row" if defect and packet.get("found_by") == "reviewer" else "test_author"
         test_path = bhpacket.acceptance_file(packet)
-        feedback: list[dict[str, str]] = []
-        last_code = self.plan_file(item, test_path)  # the author's earlier file, on the item's branch
         rounds = range(1, int(self.cfg.data.get("max_rounds", 3)) + 1)
-        now = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
-        authored = any(  # a restart: the state records this step done for this very packet
-            j.get("job") == job and j.get("packet_sha256") == now for j in self.recorded(item)
-        )
-        reddened = authored and any(
-            j.get("step") == "red_run" and j.get("packet_sha256") == now and j.get("exit_code") == 0
-            for j in self.recorded(item)
-        )
-        if reddened:  # the red run is recorded done for this packet as well
-            red = True
-        elif authored:
-            feedback, met_at_head = self.red_on_branch(packet, facts)
-            if met_at_head:
-                return await self.met_at_plan(item)
-            red = not feedback
-        else:
-            red = False
-        rnd = 0
-        for rnd in [] if red else rounds:
-            core = {
-                "task": job,
-                "item": item,
-                "packet": packet,
-                "test_path": test_path,
-                "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"),
-                "feedback": feedback,
-                **({"test_code": last_code} if last_code is not None else {}),
-            }
-            j = await self.job(
-                job,
-                f"{item}:{rnd}",
-                core,
-                {},
-                f"Write the acceptance criteria and tests of packet {item}.",
-                cwd=root,
-            )
-            if not j["ok"]:
-                return "unmet"
-            packet = {**packet, "acceptance": j["output"]["acceptance"]}
-            errs = bhpacket.validate_packet(packet)
-            if errs:  # outside the packet contract: back to the author with the teaching
-                facts += [{"kind": "gap", "item": item, "detail": bhpacket.teaching(e)} for e in errs[:5]]
-                feedback = [{"id": item, "error": bhpacket.teaching(e)} for e in errs[:5]]
-                continue
-            write_atomic(bhpacket.packet_path(root, item), json.dumps(packet, indent=2) + "\n")
-            last_code = j["output"]["test_code"]
-            packet, raw, cap_facts, _ = bhpacket.assemble(root, item)  # the plan commit holds the bytes the builder gets
-            facts += [{**f, "item": item} for f in cap_facts]
-            digest = bhpacket.custody_store(root, raw)
-            self.stamp(j, packet_sha256=digest)  # the step is done for this packet
-            self.commit(f"packet {item}")  # the packet on main; its tests only on the item's branch
-            # the plan commit names its packet as a build commit does, so the red run measures against it
-            self.plan_commit(item, {test_path: last_code}, f"brick-harness: acceptance {item}\n\nPacket: {bhpacket.trailer(packet, digest)}")
-            feedback, met_at_head = self.red_on_branch(packet, facts)
-            if met_at_head:  # the acceptance tests pass at the plan commit: built before, nothing to build
-                return await self.met_at_plan(item)
+        digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
+        # the item's tests pass one gate (``commit_tests``, decision 0005) before any build; whether a plan
+        # commit passed it is read from the commit itself. A plan the gate has not admitted (a restart, a
+        # plan made before 2.5.0) goes through the gate as it is first; the author writes only when asked.
+        plan = bhcore.plan_commit(root, item)
+        admitted = bool(plan) and bhcore.admitted(root, plan)
+        code = self.plan_file(item, test_path) if plan and not admitted else None
+        feedback: list[dict[str, Any]] = []
+        last_code, met, rnd = code, False, 0
+        for rnd in [] if admitted else rounds:
+            if code is None:
+                core = {
+                    "task": job,
+                    "item": item,
+                    "packet": packet,
+                    "test_path": test_path,
+                    "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"),
+                    "spec": self.spec_of(packet),
+                    "feedback": feedback,
+                    **({"test_code": last_code} if last_code is not None else {}),
+                }
+                j = await self.job(job, f"{item}:{rnd}", core, {}, f"Write the acceptance criteria and tests of packet {item}.", cwd=root)
+                if not j["ok"]:
+                    return "unmet"
+                packet = {**packet, "acceptance": j["output"]["acceptance"]}
+                errs = bhpacket.validate_packet(packet)
+                if errs:  # outside the packet contract: back to the author with the teaching
+                    facts += [{"kind": "gap", "item": item, "detail": bhpacket.teaching(e)} for e in errs[:5]]
+                    feedback = [{"id": item, "error": bhpacket.teaching(e)} for e in errs[:5]]
+                    continue
+                write_atomic(bhpacket.packet_path(root, item), json.dumps(packet, indent=2) + "\n")
+                packet, raw, cap_facts, _ = bhpacket.assemble(root, item)  # the plan commit holds the bytes the builder gets
+                facts += [{**f, "item": item} for f in cap_facts]
+                digest = bhpacket.custody_store(root, raw)
+                self.stamp(j, packet_sha256=digest)
+                code = j["output"]["test_code"]
+            feedback, met = await self.commit_tests(packet, digest, {test_path: code}, f"brick-harness: acceptance {item}", facts)
             if not feedback:
-                red = True
+                admitted = True
                 break
-        if not red:
-            facts.append(
-                {"kind": "stuck", "item": item, "detail": f"{item} acceptance tests are not red by assertion on its branch after {rnd} rounds"}
-            )
+            last_code, code = code, None
+        if admitted:  # the criteria reach main once judged with their tests; the tests stay on the item's branch
+            self.commit(f"packet {item}")
+        if not admitted:
+            facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests did not pass their gate (red by assertion, reviewed against their spec) after {rnd} rounds"})
             return "stuck"
+        if met:  # the acceptance tests pass at the admitted plan commit: built before, nothing to build
+            self.program_step("measurer", item, datetime.now(UTC), digest, 0)  # the measurer's verdict: met at the plan
+            return await self.met_at_plan(item)
         # L4 then L5, in rounds (QBC-51): a measurer miss, or a critical or major review finding of a
         # met build, goes back to the same builder in its clone with those messages only.
         feedback: list[str] = []
-        met_sha, base = None, self.plan_tip(item)  # the plan commit
-        base = self.on_awaiting(base, item)  # a defect fix is built on the build that awaits it
+        met_sha = None
+        base = self.on_awaiting(self.carry_build(item), item)  # the last build, carried; a defect fix on the build it fixes
         digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
-        first = 1 + max(  # rounds count per packet across runs: the state, never a counter of this run
-            (j.get("round") or 0 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest),
-            default=0,
-        )
-        # a round whose acceptance test defect the program confirmed is given back to the builder
-        limit = len(rounds) + sum(1 for j in self.recorded(item) if j.get("step") == "test_defect" and j.get("packet_sha256") == digest and j.get("exit_code") == 0)
-        rnd = first
-        while rnd <= limit:
+        rnd = 1 + max((j.get("round") or 0 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest), default=0)
+        while self.rounds_left(item, digest, len(rounds)) > 0:
             code, out, err = bhpacket.launch_builder(root, item, self.job_usd("build"), feedback, base, rnd)
             built = (
                 json.loads(out)
@@ -1331,23 +1415,23 @@ class Orchestrator:
             rnd += 1
             if not sha and built.get("test_defects"):  # the builder says a failing test is wrong
                 taught, fixed = await self.test_defects(packet, digest, built["test_defects"], facts)
-                if fixed is None:  # the corrected tests are not red by assertion at the new base
+                if fixed is None:  # the item stops for its owner
                     return "stuck"
-                if fixed:  # its author corrected it: a fresh clone of the new base, the round given back
-                    base, limit = self.plan_tip(item), limit + 1
+                if fixed:  # its author corrected it: a new plan commit, so its own round budget; the build carried
+                    base = self.on_awaiting(self.carry_build(item), item)
                 feedback = taught + feedback
             if not feedback:
                 break
         if met_sha:  # findings never change met (P4); they decide admission to main (QBC-118)
             return await self.enter_main(root, packet, met_sha, facts)
-        if feedback or first > limit:
+        if feedback or self.rounds_left(item, digest, len(rounds)) <= 0:
             facts.append(
                 {"kind": "stuck", "item": item, "detail": f"{item} reached the round limit of {len(rounds)} builder rounds for this packet; a changed packet or a higher max_rounds starts more"}
             )
         return "unmet"
 
     def red_on_branch(
-        self, packet: dict[str, Any], facts: list[dict[str, Any]]
+        self, packet: dict[str, Any], facts: list[dict[str, Any]], at: str
     ) -> tuple[list[dict[str, str]], bool]:
         """The red run on the item's branch by the one measurer (``bhcore.measure_ref`` at its plan
         commit against the kept packet): every criterion needs a test that fails by an assertion, and no test of the
@@ -1356,15 +1440,13 @@ class Orchestrator:
         root, item = self.top, packet["id"]
         digest = bhpacket.custody_store(root, bhpacket.packet_path(root, item).read_bytes())
         t0 = datetime.now(UTC)
-        plan = self.plan_tip(item, bhpacket.trailer(packet, digest))
-        at = plan or git(root, "rev-parse", "HEAD").stdout.strip()
-        res = bhcore.measure_ref(self.cfg, self.on_awaiting(at, item), orch=root)
+        plan = at  # the candidate plan commit the gate measures, its own base
+        res = bhcore.measure_ref(self.cfg, at, orch=root, plan=at)
         self.outs[item] = res["items"][0]["out"]
         accept = res["items"][0]["acceptance"]
         if accept and all(a["status"] == "met" for a in accept):  # no criterion measured is never met
             self.program_step("red_run", item, t0, digest, 1)  # not red: exit 0 is recorded only for red
-            self.program_step("measurer", item, t0, digest, 0)  # the measurer's verdict: met at HEAD
-            return [], True  # every criterion's test passes at HEAD
+            return [], True  # the caller that acts on it records the verdict (a refused correction records none)  # every criterion's test passes at HEAD
         module = bhpacket.acceptance_file(packet).removesuffix(".py").replace("/", ".")
         ids = [a["id"] for a in packet["acceptance"]]
         mine = [  # this file's cases: by module (pytest's classname) or by criterion id (any runner)
@@ -1401,130 +1483,88 @@ class Orchestrator:
     async def test_defects(
         self, packet: dict[str, Any], digest: str, claims: list[dict[str, str]], facts: list[dict[str, Any]]
     ) -> tuple[list[str], bool | None]:
-        """The builder's claims that a failing acceptance test is faulty. The builder never edits a
-        test (R3); a test red by its own fault goes back to its author (IR-M2, ATDD: the tests are
-        the author's). The program checks each claim (P3): the test failed in the measured suite,
-        it is an acceptance test of a packet, it was corrected fewer than ``limits.test_corrections``
-        times, and it passes alone at the build (an Interacting Test, Meszaros' xUnit Test
-        Patterns). A refused claim teaches the builder and its round stays spent (P4, P5). Confirmed
-        claims go, with the evidence, to the author of the file that holds the test, for one
-        corrected round; the program commits the corrected file with this packet's trailer, records
-        the claim confirmed, and records this packet red by an assertion at that new base (L3).
-        Returns the builder's lines and whether a test was corrected, or None when the corrected
-        tests broke the red run (the item is stuck)."""
+        """The builder's claims that a failing test is wrong: it passes alone and fails in the suite
+        (``isolation``), or no build that meets its criterion can pass it (``unpassable``). The program
+        never judges a claim (ATDD: the tests are their author's; P4): it resolves the claimed test to its
+        file (``bhcore.resolve_test``), and a file that is not the test author's (``bhcore.owner_of``,
+        decision 0005) goes back to the builder. Each other claim goes, with the builder's evidence whole
+        and the program's own facts on the test (ISO/IEC/IEEE 29119-3), to the author, who decides by the
+        spec passages first: it keeps the test (the claim is refused, the round stays spent) or corrects it
+        through the one gate (``commit_tests``: red, reviewed, published), which gives the item a new plan
+        commit and so a new round budget. Past ``limits.test_corrections`` corrections (the item's, whatever
+        test each fixed) the item stops for its owner. Returns the builder's lines and whether a test was corrected, or None when the item stops."""
         root, item = self.top, packet["id"]
         try:
             cases = bhcore._cases(bhcore.read_junit(root / self.outs.get(item, "-") / "junit.xml"))
         except HarnessError:
             cases = []
-        failed = [(c.classname, c.name) for c in cases if any(type(x).__name__ == "Failure" for x in c.result)]
-        red = set(failed) | {(k, n.split("[")[0]) for k, n in failed}  # a test is red when one of its parameters is
-        owners = {}  # the dotted module of each packet's acceptance file -> its packet
-        for i in self.held():
-            p, _ = bhpacket.load_packet(root, i)
-            owners[bhpacket.acceptance_file(p).removesuffix(".py").replace("/", ".")] = p
-        corrected = [j.get("test") for j in self.recorded(item) if j.get("step") == "test_defect" and j.get("exit_code") == 0]
+        build = bhpacket.BUILD_REF.format(item=item)
+        files = git(root, "ls-tree", "-r", "--name-only", build, check=False).stdout.split()
+        accept = packet.get("verifier", {}).get("acceptance_paths") or [bhpacket.acceptance_file(packet)]
+        # the corrections the gate admitted on the item's branch: read from git, as admission is (one per correction, whatever it fixed)
+        corrected = git(root, "log", "--format=%H", "--grep", "corrected on its builder's claim", f"HEAD..{bhpacket.PLAN_REF.format(item=item)}", check=False).stdout.split()
         taught: list[str] = []
 
         def record(test: str, ok: bool, wrong: str, right: str, prevent: str) -> None:
             t0 = datetime.now(UTC)
-            self.keep({**bhpacket.program_job("test_defect", item, t0, digest, 0 if ok else 1), "id": f"{item}-test_defect-{digest[:12]}-{sha([test, len(corrected)])[:12]}", "test": test})
+            self.keep({**bhpacket.program_job("test_defect", item, t0, digest, 0 if ok else 1), "id": f"{item}-test_defect-{digest[:12]}-{sha([test, len(self.recorded(item))])[:12]}", "test": test})
             line = bhcore._teach("test-defect", wrong, right, prevent)
             facts.append({"kind": "test_defect" if ok else "test_defect_refused", "item": item, "detail": test, "message": line})
             taught.append(line)
 
         shown = bhreview.limits(self.cfg.data)["findings_shown"]
-        if len(claims) > shown:
-            facts.append({"kind": "test_defect_refused", "item": item, "detail": f"{len(claims) - shown} more claims", "message": f"only the first {shown} claims are checked"})
-        checkable: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
-        disputed: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}  # tests the builder finds no build can pass
+        routed: dict[str, list[tuple[str, tuple[str, str] | None, str, str]]] = {}  # test file -> its claims
         for c in claims[:shown]:
-            head, _, name = c["test"].rpartition("::")
-            mod, _, cls = head.partition(".py::") if ".py" in head else (head, "", "")
-            classname = ".".join(x for x in [mod.removesuffix(".py").replace("/", "."), cls.replace("::", ".")] if x)
-            test = f"{classname}::{name}"
-            owner = next((p for m, p in owners.items() if classname == m or classname.startswith(m + ".")), None)
-            if (classname, name) not in red:
-                record(test, False, f"{test} did not fail by an assertion in the measured suite", "make the failing tests pass in your owned paths", "claim a test defect only for a test the measurer reported red")
-            elif owner is None:
-                record(test, False, f"{test} is not an acceptance test of any packet", "fix the tests you own in your owned paths", "claim a test defect only for an acceptance test")
-            elif corrected.count(test) >= self.cfg.limit("test_corrections"):
-                record(test, False, f"{test} was already corrected by its author", "make it pass in your owned paths", "read a test's fixtures before claiming it is faulty")
-            elif c.get("kind") == "unpassable":  # no program check can settle it: the test's author decides (ATDD)
-                disputed[(classname, name)] = (owner, c["evidence"])
-            else:
-                checkable[(classname, name)] = (owner, c["evidence"])
-        alone = bhcore.run_alone(self.cfg, bhpacket.BUILD_REF.format(item=item), list(checkable)) if checkable else {}
-        # owner -> its tests to review, with the evidence and the claim's kind
-        confirmed: dict[str, list[tuple[str, str, str]]] = {}
-        for key, (owner, evidence) in checkable.items():
-            test = "::".join(key)
-            if alone[key] != "passed":
-                record(test, False, f"{test} fails in the suite and {alone[key]} alone at your build, so the build is wrong, not the test ({evidence[:80]})", "make it pass in your owned paths", "run the test alone before claiming a test defect")
-            else:
-                confirmed.setdefault(owner["id"], []).append((test, evidence, "isolation"))
-        for key, (owner, evidence) in disputed.items():
-            confirmed.setdefault(owner["id"], []).append(("::".join(key), evidence, "unpassable"))
+            path, case = bhcore.resolve_test(c["test"], cases, files)
+            if not path or bhcore.owner_of(self.cfg, accept, path) != "test-author":
+                record(c["test"], False, f"{c['test']} names no test of the test author's", "name an acceptance or existing test as <file>::<name>; your own new tests you fix yourself", "claim only a test you may not change (decision 0005)")
+                continue
+            test = f"{path}::{c['test'].rpartition('::')[2]}"
+            if len(corrected) >= self.cfg.limit("test_corrections"):  # the item's budget, whatever test is claimed
+                facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests were corrected {len(corrected)} times on its builder's claims and {test} is claimed again: its owner decides"})
+                return taught, None
+            routed.setdefault(path, []).append((test, case, c["evidence"], c.get("kind") or "isolation"))
+        # the program's own facts on each claimed test, for its author and the record, never a verdict
+        status = {(c.classname, c.name): ("errored" if any(type(x).__name__ == "Error" for x in c.result) else "failed" if any(type(x).__name__ == "Failure" for x in c.result) else "passed") for c in cases}
+        keys = [k for ts in routed.values() for _, k, _, kind in ts if k and kind == "isolation"]
+        alone = bhcore.run_alone(self.cfg, build, keys) if keys else {}
         fixed = False
-        for oid, tests in confirmed.items():
-            op, _ = bhpacket.load_packet(root, oid)
-            path = bhpacket.acceptance_file(op)
+        for path, tests in routed.items():
             fb = [
                 {
                     "id": t,
                     "error": bhcore._teach(
-                        "test-isolation",
-                        f"it passes alone and fails in the suite after other tests ran ({ev[:80]})",
-                        "set up and reset every state the test reads in a fixture of its own file; keep its criterion and assertions",
-                        "each test owns its state: a fresh fixture per test, never the run order (xUnit Test Patterns)",
-                    )
-                    if kind == "isolation"
-                    else bhcore._teach(
-                        "test-unpassable",
-                        f"the builder finds no build that meets the criterion can pass it: {ev[:600]}",
-                        "check the evidence against the code the test reads; correct the test only if it is wrong, keeping its criterion; if it is right, return the file unchanged",
-                        "a test sets up every state its assertions read (Arrange, Act, Assert)",
+                        f"test-{kind}",
+                        f"the builder finds {'it passes alone and fails in the suite' if kind == 'isolation' else 'no build that meets its criterion can pass it'}",
+                        "judge it by the spec passages; correct only what differs, keeping its criterion",
+                        "each test sets up its own state in a fresh fixture (xUnit Test Patterns)" if kind == "isolation" else "a test checks exactly its criterion (ATDD)",
                     ),
-                    "evidence": ev,  # the builder's own words, whole: the author judges them
+                    "evidence": ev,  # the builder's own words, whole
+                    "measured": f"in the measured suite: {status.get(k, 'not run') if k else 'not run'}" + (f"; alone at the build: {alone.get(k, 'not run')}" if kind == "isolation" else ""),
                 }
-                for t, ev, kind in tests
+                for t, k, ev, kind in tests
             ]
             now = self.plan_file(item, path)  # the file as this item's suite runs it
-            core = {"task": "test_author", "item": oid, "packet": op, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "feedback": fb, **({"test_code": now} if now is not None else {})}
-            j = await self.job("test_author", f"{oid}:test-defect:{item}", core, {}, f"Correct the acceptance tests of packet {oid} that the feedback names.", cwd=root)
-            if not j["ok"] or j["output"]["test_code"] == now:  # the author kept the tests: the claims are refused
-                for t, _, kind in tests:
-                    why = "returned no correction" if not j["ok"] else "kept the test as it is"
-                    record(t, False, f"{t}: its author ({oid}) {why}", "make the failing tests pass in your owned paths", "the item goes on with the tests as they are")
+            gov = self.governing(packet, path)  # its own packet's author decides, by that packet's spec
+            core = {"task": "test_author", "item": gov["id"], "packet": gov, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "spec": self.spec_of(gov), "feedback": fb, **({"test_code": now} if now is not None else {})}
+            j = await self.job("test_author", f"{gov['id']}:test-defect:{item}:{sha(path)[:8]}", core, {}, f"Review the test {path} the feedback names against the spec, and correct it only if it is wrong.", cwd=root)
+            said = (j.get("output") or {}).get("decision") or {}
+            why = f"its author kept it: {said.get('reason', 'no reason given')} ({said.get('passage', 'no passage named')})"
+            # kept when the author says so (its decision is the one answer); unchanged bytes are no correction
+            if not j["ok"] or said.get("verdict") != "correct" or j["output"]["test_code"] == now:
+                for t, _, _, _ in tests:
+                    record(t, False, f"{t}: {why}", "make the failing tests pass in your owned paths", "claim a test only when its spec passage says otherwise")
                 continue
-            # the criteria stay the packet's: only the test file changes, on this item's branch
-            self.plan_commit(item, {path: j["output"]["test_code"]}, f"brick-harness: acceptance {item}: the tests of {oid} corrected\n\nPacket: {bhpacket.trailer(packet, digest)}")
+            feedback, _ = await self.commit_tests(packet, digest, {path: j["output"]["test_code"]}, f"brick-harness: acceptance {item}: the tests of {gov['id']} corrected on its builder's claim ({path})", facts, judge_by=gov, red=True)
+            if feedback:  # the correction did not pass the gate: the owner decides between the author and its reviewer
+                facts.append({"kind": "stuck", "item": item, "detail": f"the correction of {path} did not pass the gate: " + "; ".join(str(f.get("error", "")) for f in feedback)[:300]})
+                return taught, None
             fixed = True
-            for t, _, kind in tests:  # confirmed once the correction is committed
-                wrong = (
-                    f"{t} passes alone and fails in the suite at your build: it depends on state another test leaves"
-                    if kind == "isolation"
-                    else f"{t} could not pass for any build that meets its criterion"
-                )
-                record(t, True, wrong, f"its author ({oid}) corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
-        if not fixed:
-            return taught, False
-        again, _ = self.red_on_branch(packet, facts)  # L3 again at the new plan commit
-        try:
-            now = bhcore._cases(bhcore.read_junit(root / self.outs[item] / "junit.xml"))
-        except (HarnessError, KeyError):
-            now = []
-        others = [m for m, p in owners.items() if p["id"] in confirmed and p["id"] != item]
-        broken = [
-            f"{c.classname}::{c.name}"
-            for c in now
-            if any(type(x).__name__ in ("Failure", "Error") for x in c.result)
-            and any(c.classname == m or c.classname.startswith(m + ".") for m in others)
-        ]
-        if again or broken:
-            facts.append({"kind": "stuck", "item": item, "detail": f"the corrected tests are not red by assertion at the new base: {', '.join([a['id'] for a in again] + broken)[:200]}"})
-            return taught, None
-        return taught, True
+            for t, _, _, kind in tests:
+                record(t, True, f"{t} was wrong ({kind})", "its author corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
+        rec = [j for j in self.recorded(item) if j.get("step") == "test_defect"]
+        facts.append({"kind": "claims", "item": item, "detail": f"{len(rec)} claims by the builder of {item}: {sum(1 for j in rec if j.get('exit_code') == 0)} corrected, {sum(1 for j in rec if j.get('exit_code') != 0)} refused"})
+        return taught, fixed
 
     async def measure_packet(
         self, root: Path, packet: dict[str, Any], facts: list[dict[str, Any]]
@@ -1660,7 +1700,7 @@ class Orchestrator:
         tree = git(root, "merge-tree", "--write-tree", at, aw, check=False)
         if tree.returncode != 0:
             raise HarnessError(f"[awaiting-entry] the build awaiting entry does not merge with {at[:12]} -> re-plan {bhpacket.defect_parent(item)}")
-        msg = git(root, "log", "-1", "--format=%B", at).stdout
+        msg = git(root, "log", "-1", "--format=%B", at).stdout.rstrip() + f"\n{bhcore.AWAITING}{aw}"  # the program's own merge, so marked
         return git(root, "commit-tree", tree.stdout.split()[0], "-p", at, "-p", aw, "-m", msg).stdout.strip()
 
     def shown(self, lines: list[str]) -> list[str]:
@@ -1704,6 +1744,7 @@ class Orchestrator:
         tier: str,
         facts: list[dict[str, Any]],
         record: bool = True,
+        forced: list[dict[str, str]] | None = None,
     ) -> dict[str, Any] | None:
         """The one review job of a diff, for an item's build and for ``bh review`` alike: the
         program judges the triggers on the whole diff ``base..sha``; a fresh reviewer that never
@@ -1712,7 +1753,8 @@ class Orchestrator:
         (``record``), in gaps.json with a commit. Returns the SARIF log (one whose invocation did not
         succeed when the job did not finish), or None when no review runs."""
         root, item = self.top, packet["id"]
-        trig = bhreview.triggers(root, self.cfg.data, base, sha, tier, packet.get("kind", "slice"))
+        # ``forced``: domains the program asks judged whatever the diff's own triggers (an item's tests)
+        trig = [*(forced or []), *bhreview.triggers(root, self.cfg.data, base, sha, tier, packet.get("kind", "slice"))]
         if not trig:
             return None
         selected = packet["verifier"].get("rules", [])

@@ -117,11 +117,6 @@
           "type": "string",
           "description": "How agents call the measurer; default `bh-measure --config <config>`."
         },
-        "keep_failed_clone": {
-          "type": "boolean",
-          "default": false,
-          "description": "Keep the whole measured clone of an unmet ref under .brick-harness/clones/ for debugging; by default only its .git stays once its result is in out/."
-        },
         "timeout_s": {
           "type": "number",
           "minimum": 1,
@@ -269,6 +264,13 @@
       },
       "description": "Paths (relative to the root; a directory covers everything under it; glob patterns allowed) a built ref may not change: acceptance tests, bench programs, runner scripts. The measurer fails a ref that changes one."
     },
+    "existing_tests": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Test files (paths or globs, as protected) whose existing content only the test author changes (decision 0004: separation of duties). A build may add tests; a build that changes or deletes an existing one is tampered. Default: the common test folders and test-file names of pytest, go test, Jest and Vitest."
+    },
     "na": {
       "type": "object",
       "additionalProperties": {
@@ -402,7 +404,7 @@
         "test_corrections": {
           "type": "integer",
           "minimum": 0,
-          "description": "Times one acceptance test may go back to its author on a builder's confirmed claim that it is faulty (default 1)."
+          "description": "Times an item's tests may be corrected on its builder's claims, across all its tests (default 1); past it the item stops for its owner (decision 0005)."
         }
       }
     },

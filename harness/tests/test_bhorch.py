@@ -347,7 +347,7 @@ def test_a_full_run_goes_from_plan_to_packet_to_build_to_merge(toy, fake):
     builds = [r for r in roles if r[0] == "builder"]
     assert builds == [("builder", "json-writer")]  # the others' tests passed at HEAD already
     jw = [r[0] for r in roles if r[1] == "json-writer"]
-    assert jw == ["test_author", "red_run", "builder", "measurer", "review", "merge"]  # new behaviour is design-affecting (R6, section 6.1): the duplication check
+    assert jw == ["test_author", "red_run", "review", "builder", "measurer", "review", "merge"]  # new behaviour is design-affecting (R6, section 6.1): the duplication check
     log = git(toy, "log", "--format=%s", "main")
     assert "brick-harness: merge json-writer" in log and "brick-harness: acceptance json-writer" in log
     assert (toy / "tests" / "acceptance" / "test_json_writer.py").is_file()
@@ -368,7 +368,8 @@ def test_a_run_over_its_token_budget_stops_before_a_round(toy, fake):
     assert res["phases"]["stopped"] == "budget"
     # the first item's test author spent the budget; no further item starts (Kanban: ready work
     # waited, so gaps and plan never ran)
-    assert [j["job"] for j in res["jobs"] if j.get("job")] == ["test_author"] and len(res["phases"]["rounds"]) == 1
+    # (the gate the author's tests entered finishes: its review publishes the tests or nothing)
+    assert [j["job"] for j in res["jobs"] if j.get("job")] == ["test_author", "review"] and len(res["phases"]["rounds"]) == 1
 
 
 def test_dry_run_lists_jobs_and_changes_nothing(toy, fake):
