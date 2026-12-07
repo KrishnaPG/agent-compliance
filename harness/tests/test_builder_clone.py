@@ -12,6 +12,7 @@ LIB = Path(__file__).resolve().parent.parent / "lib"
 sys.path.insert(0, str(LIB))
 pytest.importorskip("jsonschema")
 import bhbuilder  # noqa: E402
+import bhcore  # noqa: E402
 import bhpacket  # noqa: E402
 
 PLUGIN = LIB.parents[1]
@@ -41,7 +42,7 @@ def test_clone_is_shared_at_the_base_with_no_remote_and_its_ref_changes_stay_in_
     root.mkdir()
     base = make_repo(root)
     refs = run("git", "for-each-ref", cwd=root).stdout
-    clone = root / bhpacket.CLONES_DIR / "toy_item-x"
+    clone = bhcore.clones_dir(root) / "toy_item-x"
     bhbuilder.make_clone(root, clone, base)
     assert (clone / ".git" / "objects" / "info" / "alternates").is_file()
     assert run("git", "remote", cwd=clone).stdout.strip() == ""
@@ -54,7 +55,7 @@ def test_the_program_commits_as_itself_with_packet_and_acceptance_trailers(tmp_p
     root = tmp_path / "r"
     root.mkdir()
     base = make_repo(root)
-    clone = root / bhpacket.CLONES_DIR / "toy_item-x"
+    clone = bhcore.clones_dir(root) / "toy_item-x"
     bhbuilder.make_clone(root, clone, base)
     (clone / "src" / "m.py").write_text("x = 2\n")
     (clone / ".brick-harness").mkdir(exist_ok=True)
@@ -105,14 +106,19 @@ def test_the_builder_runs_as_the_operator_with_full_permissions_on_its_items_bra
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     log = tmp_path / "model.log"
     monkeypatch.setenv("ATDD_MODEL_LOG", str(log))
+    said = "AC1 reads a view that lists completed auctions only, and the test never completes the lot"
+    fx = tmp_path / "reply.json"
+    fx.write_text(json.dumps({"replies": [{"stdout": json.dumps({"type": "result", "subtype": "success", "result": said, "structured_output": {}})}]}))
+    monkeypatch.setenv("ATDD_MODEL_FIXTURE", str(fx))
     code, out, err = bhpacket.step("launch_builder", root, "toy_item")
     assert code == 0, err
+    assert json.loads(out)["jobs"][0]["result"] == said  # the builder's last message is in its record (audit)
     launched = json.loads(log.read_text().splitlines()[-1])
     argv = launched["argv"]
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
     assert launched["path"].split(os.pathsep)[0] == str(PLUGIN / "bin")  # its bh is this plugin's, not the caller's
     assert "--settings" not in argv and "--allowedTools" not in argv
-    clone = next((root / bhpacket.CLONES_DIR).iterdir())
+    clone = next(bhcore.clones_dir(root).iterdir())
     assert run("git", "rev-parse", "HEAD", cwd=clone).stdout.strip() == plan
     assert run("git", "rev-parse", bhpacket.PLAN_REF.format(item="toy_item"), cwd=clone).stdout.strip() == plan
     assert run("git", "symbolic-ref", "HEAD", cwd=clone).stdout.strip() == bhpacket.PLAN_REF.format(item="toy_item")  # handed the branch

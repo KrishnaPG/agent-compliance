@@ -14,6 +14,7 @@ import pytest
 LIB = Path(__file__).resolve().parent.parent / "lib"
 sys.path.insert(0, str(LIB))
 pytest.importorskip("jsonschema")
+import bhcore  # noqa: E402
 import bhpacket  # noqa: E402
 
 PACKET = json.loads((LIB.parent / "acceptance" / "fixtures" / "packet" / "toy_item" / "valid.json").read_text())
@@ -59,7 +60,7 @@ def test_the_clone_holds_only_its_launch_packet_and_the_job_records_the_round_ou
     fake_claude(tmp_path, monkeypatch, edit)
     code, out, err = bhpacket.step("launch_builder", root, "toy_item")
     assert code == 0, err
-    clone = next((root / bhpacket.CLONES_DIR).iterdir())
+    clone = next(bhcore.clones_dir(root).iterdir())
     assert [p.name for p in sorted((clone / bhpacket.PACKETS_DIR).glob("*.json"))] == ["toy_item.json"]
     res = json.loads(out)
     job = res["jobs"][0]

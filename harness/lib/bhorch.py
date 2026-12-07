@@ -995,8 +995,12 @@ class Orchestrator:
         approve: list[str] | None = None,
         owners: list[tuple[str, str]] | None = None,
         decline: list[str] | None = None,
+        only: list[str] | None = None,
     ) -> dict[str, Any]:
+        """``only``: build just these items of the queue (``bh run --item``); gaps, plan and harvest wait."""
         cfg, skip = self.cfg, skip or []
+        if only:
+            skip = [*skip, "gaps", "plan", "harvest"]
         res: dict[str, Any] = {
             "dry_run": self.dry,
             "setup": self.phase_setup(approve, owners, decline),
@@ -1026,7 +1030,7 @@ class Orchestrator:
         # the queue again after each item: a merge makes its dependents ready; every kind is built
         # one way; a re-tiered item runs once more at its new tier (a tier only rises, so at most once)
         for _ in range((len(s["bricks"]) + len(self.held())) * len(bhpacket.TIER_RANK)):
-            item = next(iter(self.queue(tried)), None)
+            item = next((i for i in self.queue(tried) if not only or i in only), None)
             if item is None:
                 break
             tried.add(item)
@@ -1433,6 +1437,7 @@ class Orchestrator:
         if len(claims) > shown:
             facts.append({"kind": "test_defect_refused", "item": item, "detail": f"{len(claims) - shown} more claims", "message": f"only the first {shown} claims are checked"})
         checkable: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
+        disputed: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}  # tests the builder finds no build can pass
         for c in claims[:shown]:
             head, _, name = c["test"].rpartition("::")
             mod, _, cls = head.partition(".py::") if ".py" in head else (head, "", "")
@@ -1445,16 +1450,21 @@ class Orchestrator:
                 record(test, False, f"{test} is not an acceptance test of any packet", "fix the tests you own in your owned paths", "claim a test defect only for an acceptance test")
             elif corrected.count(test) >= self.cfg.limit("test_corrections"):
                 record(test, False, f"{test} was already corrected by its author", "make it pass in your owned paths", "read a test's fixtures before claiming it is faulty")
+            elif c.get("kind") == "unpassable":  # no program check can settle it: the test's author decides (ATDD)
+                disputed[(classname, name)] = (owner, c["evidence"])
             else:
                 checkable[(classname, name)] = (owner, c["evidence"])
         alone = bhcore.run_alone(self.cfg, bhpacket.BUILD_REF.format(item=item), list(checkable)) if checkable else {}
-        confirmed: dict[str, list[tuple[str, str]]] = {}  # owner -> its tests that passed alone, with the evidence
+        # owner -> its tests to review, with the evidence and the claim's kind
+        confirmed: dict[str, list[tuple[str, str, str]]] = {}
         for key, (owner, evidence) in checkable.items():
             test = "::".join(key)
             if alone[key] != "passed":
                 record(test, False, f"{test} fails in the suite and {alone[key]} alone at your build, so the build is wrong, not the test ({evidence[:80]})", "make it pass in your owned paths", "run the test alone before claiming a test defect")
             else:
-                confirmed.setdefault(owner["id"], []).append((test, evidence))
+                confirmed.setdefault(owner["id"], []).append((test, evidence, "isolation"))
+        for key, (owner, evidence) in disputed.items():
+            confirmed.setdefault(owner["id"], []).append(("::".join(key), evidence, "unpassable"))
         fixed = False
         for oid, tests in confirmed.items():
             op, _ = bhpacket.load_packet(root, oid)
@@ -1467,22 +1477,36 @@ class Orchestrator:
                         f"it passes alone and fails in the suite after other tests ran ({ev[:80]})",
                         "set up and reset every state the test reads in a fixture of its own file; keep its criterion and assertions",
                         "each test owns its state: a fresh fixture per test, never the run order (xUnit Test Patterns)",
+                    )
+                    if kind == "isolation"
+                    else bhcore._teach(
+                        "test-unpassable",
+                        f"the builder finds no build that meets the criterion can pass it: {ev[:600]}",
+                        "check the evidence against the code the test reads; correct the test only if it is wrong, keeping its criterion; if it is right, return the file unchanged",
+                        "a test sets up every state its assertions read (Arrange, Act, Assert)",
                     ),
+                    "evidence": ev,  # the builder's own words, whole: the author judges them
                 }
-                for t, ev in tests
+                for t, ev, kind in tests
             ]
             now = self.plan_file(item, path)  # the file as this item's suite runs it
             core = {"task": "test_author", "item": oid, "packet": op, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "feedback": fb, **({"test_code": now} if now is not None else {})}
             j = await self.job("test_author", f"{oid}:test-defect:{item}", core, {}, f"Correct the acceptance tests of packet {oid} that the feedback names.", cwd=root)
-            if not j["ok"]:  # nothing changed: the claims stay unconfirmed and the builder is told so
-                for t, _ in tests:
-                    record(t, False, f"{t} passes alone, but its author ({oid}) returned no correction", "make the failing tests pass in your owned paths", "the item goes on with the tests as they are")
+            if not j["ok"] or j["output"]["test_code"] == now:  # the author kept the tests: the claims are refused
+                for t, _, kind in tests:
+                    why = "returned no correction" if not j["ok"] else "kept the test as it is"
+                    record(t, False, f"{t}: its author ({oid}) {why}", "make the failing tests pass in your owned paths", "the item goes on with the tests as they are")
                 continue
             # the criteria stay the packet's: only the test file changes, on this item's branch
             self.plan_commit(item, {path: j["output"]["test_code"]}, f"brick-harness: acceptance {item}: the tests of {oid} corrected\n\nPacket: {bhpacket.trailer(packet, digest)}")
             fixed = True
-            for t, _ in tests:  # confirmed once the correction is committed
-                record(t, True, f"{t} passes alone and fails in the suite at your build: it depends on state another test leaves", f"its author ({oid}) corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
+            for t, _, kind in tests:  # confirmed once the correction is committed
+                wrong = (
+                    f"{t} passes alone and fails in the suite at your build: it depends on state another test leaves"
+                    if kind == "isolation"
+                    else f"{t} could not pass for any build that meets its criterion"
+                )
+                record(t, True, wrong, f"its author ({oid}) corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
         if not fixed:
             return taught, False
         again, _ = self.red_on_branch(packet, facts)  # L3 again at the new plan commit
@@ -1513,7 +1537,7 @@ class Orchestrator:
         tier the packet was re-planned at when its diff raised it (R6, QBC-30), else None."""
         item, t0 = packet["id"], datetime.now(UTC)
         clones = sorted(
-            (root / bhpacket.CLONES_DIR).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime
+            bhcore.clones_dir(root).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime
         )
         digest = bhpacket.custody_digest(root, item) or ""  # identity comes from custody alone
         if not clones:
@@ -2208,7 +2232,7 @@ async def dispatch(orch: Orchestrator, cmd: str, a: argparse.Namespace) -> dict[
         owners = [tuple(o.split("=", 1)) for o in a.owner]
         if any(len(o) != 2 for o in owners):
             raise HarnessError("--owner takes PATTERN=OWNER")
-        return await orch.run(a.skip, a.approve, owners, a.decline)  # type: ignore[arg-type]
+        return await orch.run(a.skip, a.approve, owners, a.decline, a.item)  # type: ignore[arg-type]
     s0 = orch.state()
     sellable0 = set(s0["value"]["sellable_at_head"])
     phases: dict[str, Any]
@@ -2267,6 +2291,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", parents=[common], help="gaps, plan, then each packet (test author, builder clone, measurer); harvest")
     r.add_argument("--skip", nargs="*", default=[], choices=["gaps", "plan", "harvest"])
+    r.add_argument("--item", action="append", help="build only this queued item (repeatable); gaps, plan and harvest wait")
     r.add_argument(
         "--approve",
         nargs="*",

@@ -44,6 +44,12 @@ harvest, measure.
 
 **Where a builder runs (decision 0002, O4).** The builder runs as the operator, with full permissions and no sandbox, in a `git clone --shared` at the item's plan commit. Its `bh check` is the measurer's sealed run. Integrity comes from structure: the program commits the build, the measurer lays the plan commit's protected paths over it and reports a change to them as tampering, and main's entry check runs again.
 
+**Clones live outside the project (XDG Base Directory spec).** Builder clones and measurement checkouts are in `$XDG_STATE_HOME/agent-compliance/<repo>-<hash>/clones` (default `~/.local/state`, `bhcore.clones_dir`), never under the project's tree, so a project's own checks that walk its files never meet them; a sealed run hides them.
+
+**A test the builder believes wrong goes to its author.** A builder ends its round with `test_defects`: `kind` `isolation` (it passes alone and fails in the suite; the program runs it alone to check) or `unpassable` (no build that meets its criterion can pass it, with evidence naming the code it reads). Either goes, with the builder's evidence whole, to the test's author, who corrects the test on the item's branch or returns it unchanged; a kept test refuses the claim and the round is spent. The builder's last message is kept in its job record (`result`), so a round is explained from its record.
+
+**One item: `bh run --item ID`** builds only that queued item through the whole flow (test author, builder, measurer, review, merge); gaps, plan and harvest wait.
+
 **Acceptance tests live on the item's branch (decision 0003).** The program commits the test author's file on the item's branch `bh/<item>` (`bhpacket.PLAN_REF`) and pushes it to `origin` at once, never on main; the plan commit is read by its subject (`bhcore.plan_commit`), never as the branch tip; the red run, the builder's clone and every diff of the build start at that plan commit. The merge brings the tests and the code that makes them pass to main together, so main stays green.
 
 **The run result** (`<measure_out>/run-result.json`, and a short text print) leads with the

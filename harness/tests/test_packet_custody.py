@@ -11,6 +11,7 @@ import pytest
 LIB = Path(__file__).resolve().parent.parent / "lib"
 sys.path.insert(0, str(LIB))
 pytest.importorskip("jsonschema")
+import bhcore  # noqa: E402
 import bhpacket  # noqa: E402
 from bhcore import HarnessError  # noqa: E402
 
@@ -69,7 +70,7 @@ def test_launch_registers_a_copy_and_a_clone_edit_changes_nothing_kept(tmp_path,
     digest = doc["jobs"][0]["packet_sha256"]
     kept = bhpacket.custody_path(tmp_path, digest)
     clone_copy = (
-        next((tmp_path / bhpacket.CLONES_DIR).iterdir()) / bhpacket.PACKETS_DIR / "toy_item.json"
+        next(bhcore.clones_dir(tmp_path).iterdir()) / bhpacket.PACKETS_DIR / "toy_item.json"
     )
     assert clone_copy.read_bytes() == kept.read_bytes()
     clone_copy.write_text("edited")

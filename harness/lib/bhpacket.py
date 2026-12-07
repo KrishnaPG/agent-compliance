@@ -42,7 +42,6 @@ STEPS = (
 CUSTODY_DIR = (
     ".brick-harness/custody"  # the authoritative packets, one file per digest, outside every clone
 )
-CLONES_DIR = ".brick-harness/clones"
 BUILDER_AGENT = "harness-builder"
 # The launch prompt is one fixed line: the packet reaches the builder through the SessionStart hook
 # (hooks/h1.py), the one delivery channel, so no packet text travels in argv or stdin.
@@ -618,7 +617,7 @@ def launch_builder(
     import bhcore
 
     base = base or bhcore.plan_commit(root, item) or bhorch.git(root, "rev-parse", "HEAD").stdout.strip()
-    clone = root / CLONES_DIR / f"{item}-{digest[:12]}-{base[:12]}"  # one clone per packet and base
+    clone = bhcore.clones_dir(root) / f"{item}-{digest[:12]}-{base[:12]}"  # one clone per packet and base
     bhbuilder.make_clone(root, clone, base, plan)
     register(root, clone, digest)
     # decision 0002, O4: the builder runs as the operator with full permissions and no sandbox; the
@@ -670,6 +669,8 @@ def launch_builder(
         "subtype": cli.get("subtype"),  # the CLI's own outcome (success, error_max_turns, error_max_budget_usd...)
         "num_turns": cli.get("num_turns"),
         "tree_changed": after != before,  # false: the round was a no-op, recorded as a fact
+        # the builder's own last message, kept for audit (a round is explained from its record, not a guess)
+        "result": str(cli.get("result") or "")[-4000:],
         "cost_usd": float(cli.get("total_cost_usd") or 0),
         "tokens": t["input"] + t["output"],
         "packet_sha256": digest,
@@ -682,9 +683,11 @@ def commit_build(root: Path, item: str) -> tuple[int, str, str]:
     """The program's own commit of the builder's change in the item's clone (also run by launch)."""
     packet, raw = load_packet(root, item)
     digest = hashlib.sha256(raw).hexdigest()
-    clones = sorted((root / CLONES_DIR).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime)
+    import bhcore
+
+    clones = sorted(bhcore.clones_dir(root).glob(f"{item}-*"), key=lambda p: p.stat().st_mtime)
     if not clones:
-        return 1, "", f"[commit_build] no clone of {item} under {CLONES_DIR} -> launch the builder first . {SPEC}\n"
+        return 1, "", f"[commit_build] no clone of {item} under {bhcore.clones_dir(root)} -> launch the builder first . {SPEC}\n"
     sha, facts = publish_build(root, clones[-1], packet, digest)
     write_report(root, facts)
     return 0, result_json("commit_build", raw, facts, commit=sha), ""

@@ -12,13 +12,15 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 
 @pytest.fixture(autouse=True)
-def hermetic_env(monkeypatch):
+def hermetic_env(monkeypatch, tmp_path_factory):
     """Each test owns the program's and the model stub's environment inputs (hermetic tests, pytest
     monkeypatch): the BH_* and ATDD_* variables of the shell that started pytest are removed, so the
     suite gives one result wherever it runs, inside an acceptance row's environment included (the row's
     ATDD_MODEL_STATE counter would otherwise answer a test's stub launch with another launch's reply)."""
     for name in [n for n in os.environ if n.startswith(("BH_", "ATDD_"))]:
         monkeypatch.delenv(name)
+    # the harness's clones live in the user's state directory (bhcore.clones_dir): each test gets its own
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("state")))
 
 
 @pytest.fixture(scope="session")

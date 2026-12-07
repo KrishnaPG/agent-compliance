@@ -1228,11 +1228,26 @@ def _check_lesson(cmd: str, r: dict[str, Any], rules: list[dict[str, str]], log:
     )
 
 
+def clones_dir(top: Path) -> Path:
+    """Where the harness's builder clones and measurement checkouts live: outside the project's source
+    tree, in the user's state directory (XDG Base Directory spec, ``$XDG_STATE_HOME``, default
+    ``~/.local/state``), one folder per repository path; as Bazel keeps its output base outside the
+    workspace. A project's own checks that walk its tree never meet them."""
+    home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    key = hashlib.sha256(str(top.resolve()).encode()).hexdigest()[:12]
+    return home / "agent-compliance" / f"{top.name}-{key}" / "clones"
+
+
+def _hidden(top: Path) -> list[Path]:
+    """What a sealed run never sees: the harness's state in the project and its clones."""
+    return [top / HDIR, clones_dir(top)]
+
+
 def snapshot_working_tree(top: Path) -> str:
     """The sha of a commit holding HEAD plus the working tree, built with a temporary index so
     the repository's own index, branches and refs stay as they are. The packet directory and the
     harness's own clones and outputs are left out: they are not part of the tree being checked."""
-    scratch_root = top / HDIR / "clones"
+    scratch_root = clones_dir(top)
     scratch_root.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="index-", dir=scratch_root))
     try:
@@ -1628,7 +1643,7 @@ def tests_pass(cfg: Config, ref: str) -> dict[str, Any]:
         env = dict(_project_environ(), BH_OUT=str(co))
         prepare(cfg, co, env, {"out": co, "workdir": co, "root": co, **cfg.slot(0)})
         cmd = _test_cmd(co, co / ".bh-junit.xml", env)
-        r = _run(cmd, co, co, env, float(cfg.data.get("commands", {}).get("timeout_s", 600)), [top / HDIR], cfg.writable)
+        r = _run(cmd, co, co, env, float(cfg.data.get("commands", {}).get("timeout_s", 600)), _hidden(top), cfg.writable)
     return {"passed": r["exit"] == 0, "cmd": cmd, "tail": r["tail"][-300:]}
 
 
@@ -1659,7 +1674,7 @@ def run_alone(cfg: Config, ref: str, cases: list[tuple[str, str]]) -> dict[tuple
     base = plan_base(top, item, sha)
     timeout = float(cfg.data.get("commands", {}).get("timeout_s", 600))
     out: dict[tuple[str, str], str] = {}
-    _, clone = _claim(top / HDIR / "clones", f"alone-{sha[:12]}")
+    _, clone = _claim(clones_dir(top), f"alone-{sha[:12]}")
     with clean_checkout(top, sha, clone) as co:
         overlay_plan(cfg, top, co, base)
         env = dict(_project_environ())
@@ -1683,7 +1698,7 @@ def run_alone(cfg: Config, ref: str, cases: list[tuple[str, str]]) -> dict[tuple
                 continue
             junit = co / f".bh-junit-alone-{n}.xml"
             cmd = f"{lines[0]} -p no:cacheprovider --junitxml={shlex.quote(str(junit))} {shlex.quote(node)}"
-            _run(cmd, co, co, env, timeout, [top / HDIR])
+            _run(cmd, co, co, env, timeout, _hidden(top))
             try:
                 ran = _cases(read_junit(junit))
             except HarnessError:
@@ -1900,7 +1915,7 @@ def diff_facts(
                     ),
                 }
             )
-    hide = [top / HDIR]
+    hide = _hidden(top)
     env = dict(_project_environ(), BH_OUT=str(co))
     cand = _lint_view(co, {t: changed[t][1] for t in changed}, env, hide, tools)
     cand_ids, cand_skipped = _case_ids(cases)
@@ -2049,11 +2064,11 @@ def measure_ref(
         if t:
             tampered = True
             fact("tampered", f"{st} {path}", _teach(rule, wrong, right, prevent))
-    slot, clone = _claim(top / HDIR / "clones", sha[:12])
+    slot, clone = _claim(clones_dir(top), sha[:12])
     out = out_root / item / f"{sha[:12]}-{slot}"
     out.mkdir(parents=True, exist_ok=True)
     cases: list[Any] = []
-    seal = [top / HDIR]  # bh check is sealed as the measurer's run is: the builder runs as the operator (decision 0002, O4)
+    seal = _hidden(top)  # bh check is sealed as the measurer's run is: the builder runs as the operator (decision 0002, O4)
     timeout = float(cfg.data.get("commands", {}).get("timeout_s", 600))
     rules = pk.get("verifier", {}).get("rules", [])
     checks_run: list[str] = []

@@ -136,3 +136,46 @@ def test_an_item_red_on_branch_is_finished_before_a_stale_item_is_rebuilt(toy, f
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"
     assert "builder" not in roles(res, "json-writer")  # re-measured after the merge, never rebuilt
     assert res["status"]["all_met"], res["status"]
+
+
+UNPASSABLE = PRETTY.replace("'[\\n {\\n  \"a\": \"1\"\\n }\\n]'", "'[{\"a\": \"1\"}]'")  # indent=1 can never print one line
+
+
+def unpassable_spec(fake, csv2json_tests, first_build):  # noqa: F811
+    built = {"src/csv2json.py": CSV2JSON}
+    claim = {"test_defects": [{"test": OWN_ID, "kind": "unpassable", "evidence": "indent=1 prints one key per line; the test expects one line"}]}
+    fake.spec(
+        rounds_by_item={
+            "harness-test-author": {
+                "csv-reader": [{"output": ACCEPT["csv-reader"]}],
+                "json-writer": [answer("json-writer", OWNED)],
+                "csv2json": [answer("csv2json", c) for c in csv2json_tests],
+            },
+            "harness-builder": {
+                "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
+                "csv2json": [{"files": first_build, "output": claim}, {"files": built}],
+            },
+        }
+    )
+
+
+def test_a_test_no_build_can_pass_goes_to_its_author_who_corrects_it(toy, fake):  # noqa: F811
+    """A wrong assertion (not shared state) has a route too: the builder says the test cannot pass and
+    why; its author, not the builder, decides and corrects it on the item's branch (ATDD)."""
+    unpassable_spec(fake, [UNPASSABLE, PRETTY], {"src/csv2json.py": CSV2JSON})
+    res = run(orch(toy).run(skip=["harvest"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"
+    fixes = [i for i in inputs(toy, "csv2json") if i.get("feedback")]
+    assert len(fixes) == 1 and fixes[0]["feedback"][0]["evidence"].startswith("indent=1 prints one key per line")
+    assert fixes[0]["test_code"] == UNPASSABLE  # the author starts from the file on the branch
+    assert (toy / "tests" / "acceptance" / "test_csv2json.py").read_text() == PRETTY  # merged with the build
+
+
+def test_a_test_its_author_keeps_is_refused_and_the_round_is_spent(toy, fake):  # noqa: F811
+    unpassable_spec(fake, [PRETTY, PRETTY], {})  # the test was right and the first round built nothing
+    res = run(orch(toy).run(skip=["harvest"]))
+    report = (toy / ".brick-harness" / "run-report.txt").read_text()
+    assert "test_defect_refused: csv2json: tests.acceptance.test_csv2json::test_csv2json_AC1_indents" in report
+    rounds = [j["round"] for j in res["jobs"] if j.get("role") == "builder" and j.get("item") == "csv2json"]
+    assert rounds == [1, 2]  # the refused claim spent round 1; round 2 built it
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"

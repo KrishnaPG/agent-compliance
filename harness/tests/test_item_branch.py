@@ -47,3 +47,23 @@ def test_a_commit_added_on_the_branch_is_never_taken_as_the_tests(toy):  # noqa:
     assert git(toy, "rev-parse", REF) != plan
     assert bhcore.plan_commit(toy, "json-writer") == plan  # the tests are the plan commit's
     assert bhcore.plan_commit(toy, "json") == ""  # a prefix of another item's id names no plan
+
+
+def test_run_with_item_builds_only_that_item(toy, monkeypatch, capsys):  # noqa: F811
+    """`bh run --item X`: one item through the whole flow; the rest of the queue waits (no agent for it)."""
+    import json as _json
+
+    import bhorch
+
+    started = []
+
+    async def flow(self, item, facts):
+        started.append(item)
+        return "unmet"
+
+    monkeypatch.setattr(bhorch.Orchestrator, "packet_flow", flow)
+    monkeypatch.chdir(toy)
+    assert bhorch.main(["run", "--item", "json-writer"]) == 0, capsys.readouterr().out
+    assert started == ["json-writer"]
+    result = _json.loads((toy / ".brick-harness" / "out" / "run-result.json").read_text())
+    assert result["phases"]["gaps"] is None and result["phases"]["plan"] is None
