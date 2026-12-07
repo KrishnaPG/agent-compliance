@@ -1134,45 +1134,60 @@ class Orchestrator:
         branch merges into main as it is, so its tests guard main from now on, then HEAD is measured."""
         root = self.top
         ref = bhpacket.PLAN_REF.format(item=item)
-        if not self.dry and git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip():
-            _, conflicts = bhcore.merge_refs(self.cfg, root, [{"item": item, "ref": ref}])
+        plan = bhcore.plan_commit(root, item)  # the plan commit, never whatever else the branch holds
+        if not self.dry and plan:
+            _, conflicts = bhcore.merge_refs(self.cfg, root, [{"item": item, "ref": plan}])
             if conflicts:
                 self.facts += [{"kind": "conflict", "item": item, "detail": ", ".join(c["paths"])} for c in conflicts]
                 return "unmet"
             git(root, "update-ref", "-d", ref)
+            self.share(ref, delete=True)
         await self.measure_all([(item, "HEAD")])
         self.commit("scoreboard")
         return "met"
 
     def plan_tip(self, item: str, trailer: str = "") -> str:
-        """The item's plan commit: the tip of its branch (``bhpacket.PLAN_REF``) when ``trailer`` is
-        empty or the tip carries that Packet trailer; else empty when a trailer was asked for; else HEAD."""
+        """The item's plan commit (``bhcore.plan_commit``) when ``trailer`` is empty or the commit carries
+        that Packet trailer; else empty when a trailer was asked for; else HEAD."""
         root = self.top
-        tip = git(root, "rev-parse", "-q", "--verify", bhpacket.PLAN_REF.format(item=item), check=False).stdout.strip()
-        if tip and (not trailer or trailer in git(root, "log", "-1", "--format=%B", tip).stdout):
-            return tip
+        plan = bhcore.plan_commit(root, item)
+        if plan and (not trailer or trailer in git(root, "log", "-1", "--format=%B", plan).stdout):
+            return plan
         return "" if trailer else git(root, "rev-parse", "HEAD").stdout.strip()
 
     def plan_file(self, item: str, path: str) -> str | None:
-        """``path`` at the item's plan commit, or None when the item has no branch or no such file."""
-        ref = bhpacket.PLAN_REF.format(item=item)
-        p = git(self.top, "show", f"{ref}:{path}", check=False)
-        return p.stdout if p.returncode == 0 else None
+        """``path`` at the item's plan commit, or None when the item has no plan or no such file."""
+        plan = bhcore.plan_commit(self.top, item)
+        p = git(self.top, "show", f"{plan}:{path}", check=False) if plan else None
+        return p.stdout if p is not None and p.returncode == 0 else None
 
     def plan_commit(self, item: str, files: dict[str, str], message: str) -> str:
-        """Commit ``files`` on the item's plan ref (``bhpacket.PLAN_REF``): on its tip when it has one,
-        else on HEAD (with an awaiting parent build merged in, ``on_awaiting``). Main, the index and the
-        working tree stay as they are."""
+        """Commit ``files`` on the item's branch (``bhpacket.PLAN_REF``, ``bh/<item>``): on its tip when it
+        has one, else on HEAD (with an awaiting parent build merged in, ``on_awaiting``), then push the
+        branch (GitHub flow: the test author's work is on the remote as soon as it exists). Main, the
+        index and the working tree stay as they are."""
         if self.dry:
             return ""
         root = self.top
         ref = bhpacket.PLAN_REF.format(item=item)
         tip = git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip()
         if not tip or git(root, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode == 0:
-            # a new plan, or one already merged: on HEAD, with the build a defect fixes when it awaits entry
-            # (its parent's tests are on that build, not on main)
+            # a new branch, or one already merged: on HEAD, with the build a defect fixes when it awaits
+            # entry (its parent's tests are on that build, not on main)
             tip = self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)
-        return bhcore.commit_on_ref(root, ref, tip, files, message)
+        sha = bhcore.commit_on_ref(root, ref, tip, files, message)
+        self.share(ref)
+        return sha
+
+    def share(self, ref: str, delete: bool = False) -> None:
+        """Push the item's branch to ``origin``, or delete it there once merged (GitHub flow); a project
+        with no ``origin`` keeps it local. A failed push is an error of the run, never silent."""
+        root = self.top
+        if self.dry or git(root, "remote", "get-url", "origin", check=False).returncode:
+            return
+        p = git(root, "push", "-q", "origin", f":{ref}" if delete else f"{ref}:{ref}", check=False)
+        if p.returncode and not delete:
+            self.errors.append(f"[branch-push] {ref} is not on origin: {p.stderr.strip()[:200]} -> push it by hand (git push origin {ref}); meanwhile the acceptance tests are on this machine only")
 
     def packet_met(self, item: str) -> bool:
         """A packet outside the plan (the scoreboard holds plan items only) is met when the order
@@ -1550,8 +1565,9 @@ class Orchestrator:
             self.program_step("merge", entered, t0, bhpacket.custody_digest(root, entered) or "")
             git(root, "update-ref", "-d", bhpacket.AWAIT_REF.format(item=entered))
             await self.measure_all([(entered, "HEAD")])
-        if not self.dry:  # the item's branch is merged: its tests are on main with its code
+        if not self.dry:  # the item's branch is merged: its tests are on main with its code (GitHub flow: delete it)
             git(root, "update-ref", "-d", bhpacket.PLAN_REF.format(item=item), check=False)
+            self.share(bhpacket.PLAN_REF.format(item=item), delete=True)
         (at_head,) = await self.measure_all([(item, "HEAD")])
         self.commit("scoreboard")
         if at_head.get("status") == "unmet":  # red on merged HEAD: a defect under it

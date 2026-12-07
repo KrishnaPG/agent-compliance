@@ -74,7 +74,7 @@ Every stage of the flow writes one output in a standard format. This file names,
 
 | Part | Standard | Why |
 |---|---|---|
-| Acceptance criteria to tests | In a project: the test author writes plain tests in the project's own framework, one file per item, each test named after its criterion id; red on the item's branch (`refs/bh-plan/<item>`, decision 0003) is read from the project's own test command's JUnit XML (an error is not red). In the plugin itself: keyword-driven testing (ISTQB; FIT/FitNesse tables), rows from closed catalogs collected by pytest | A project needs nothing of the plugin to run its tests (G6, P9); the builder never writes them (R3) |
+| Acceptance criteria to tests | In a project: the test author writes plain tests in the project's own framework, one file per item, each test named after its criterion id; red on the item's branch (`bh/<item>`, decision 0003) is read from the project's own test command's JUnit XML (an error is not red). In the plugin itself: keyword-driven testing (ISTQB; FIT/FitNesse tables), rows from closed catalogs collected by pytest | A project needs nothing of the plugin to run its tests (G6, P9); the builder never writes them (R3) |
 | Test code | The project's own framework (pytest for the plugin), each test marked with its acceptance id | Convention over configuration (P9) |
 | Results | JUnit XML | Every runner emits it |
 | Traceability | The acceptance id is the test's node id and its JUnit `criterion` property (ISO/IEC/IEEE 29148) | One test per `acceptance[*]` item, one id per test; no manifest to go stale |

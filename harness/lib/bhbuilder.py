@@ -40,9 +40,10 @@ def make_clone(root: Path, clone: Path, base: str, plan_ref: str = "") -> None:
     _git(root, "clone", "-q", "--shared", "--no-checkout", str(root), str(clone))
     _git(clone, "remote", "remove", "origin")
     _git(clone, "sparse-checkout", "set", "--no-cone", "/*", f"!/{PACKETS_DIR}/")
-    _git(clone, "checkout", "-q", "--detach", base)
-    if plan_ref:
-        _git(clone, "update-ref", plan_ref, base)
+    if plan_ref:  # the builder is handed the item's branch, checked out at its plan commit
+        _git(clone, "checkout", "-q", "-B", plan_ref.removeprefix("refs/heads/"), base)
+    else:
+        _git(clone, "checkout", "-q", "--detach", base)
 
 
 def commit_message(packet: dict[str, Any], digest: str) -> str:

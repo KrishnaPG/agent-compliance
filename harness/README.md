@@ -44,7 +44,7 @@ harvest, measure.
 
 **Where a builder runs (decision 0002, O4).** The builder runs as the operator, with full permissions and no sandbox, in a `git clone --shared` at the item's plan commit. Its `bh check` is the measurer's sealed run. Integrity comes from structure: the program commits the build, the measurer lays the plan commit's protected paths over it and reports a change to them as tampering, and main's entry check runs again.
 
-**Acceptance tests live on the item's branch (decision 0003).** The program commits the test author's file on `refs/bh-plan/<item>` (`bhpacket.PLAN_REF`), never on main; the red run, the builder's clone and every diff of the build start at that plan commit. The merge brings the tests and the code that makes them pass to main together, so main stays green.
+**Acceptance tests live on the item's branch (decision 0003).** The program commits the test author's file on the item's branch `bh/<item>` (`bhpacket.PLAN_REF`) and pushes it to `origin` at once, never on main; the plan commit is read by its subject (`bhcore.plan_commit`), never as the branch tip; the red run, the builder's clone and every diff of the build start at that plan commit. The merge brings the tests and the code that makes them pass to main together, so main stays green.
 
 **The run result** (`<measure_out>/run-result.json`, and a short text print) leads with the
 product view: `product` (sellable at HEAD with slices, what became sellable this run, the

@@ -26,7 +26,7 @@ from bhcore import RESULT_VERSION, SIZING_DEFAULT, HarnessError, load_schema
 PACKETS_DIR = ".brick-harness/packets"
 RUN_REPORT = ".brick-harness/run-report.txt"
 BUILD_REF = "refs/bh-build/{item}"  # the item's build commit, set by the program only; its own namespace, so `bh/<item>` names one ref (gitrevisions(7): an ambiguous name resolves to refs/<name> first)
-PLAN_REF = "refs/bh-plan/{item}"  # the item's plan commit (its acceptance tests), off main while its build is unmerged; set by the program only, never a branch a builder or person pushes (bh/<item>)
+PLAN_REF = "refs/heads/bh/{item}"  # the item's branch (GitHub flow): its plan commit, the acceptance tests, pushed when made; merged with its build, then deleted
 AWAIT_REF = "refs/bh-awaiting/{item}"  # a met build main did not admit (QBC-118), set by the program only
 
 SPEC = "docs/spec/packet-standards.md"
@@ -605,7 +605,7 @@ def launch_builder(
     start the builder with the fixed prompt. SessionStart delivers the packet (hooks/h1.py). A later
     round reuses the clone (same packet and base) and the prompt adds only the missed checks' or the
     review's teaching messages (QBC-51, QBC-55). ``base`` is the item's plan commit, the same for
-    all its rounds (default the item's branch, ``PLAN_REF``, else HEAD), so a record committed between
+    all its rounds (default the plan commit on the item's branch ``bh/<item>``, else HEAD), so a record committed between
     rounds never starts a new clone.
     ``round_no`` is the builder round the order engine counted from its state; the job carries it."""
     import bhorch
@@ -615,7 +615,9 @@ def launch_builder(
         return 1, "", err
     digest = custody_store(root, raw)
     plan = PLAN_REF.format(item=item)
-    base = base or bhorch.git(root, "rev-parse", "-q", "--verify", plan, check=False).stdout.strip() or bhorch.git(root, "rev-parse", "HEAD").stdout.strip()
+    import bhcore
+
+    base = base or bhcore.plan_commit(root, item) or bhorch.git(root, "rev-parse", "HEAD").stdout.strip()
     clone = root / CLONES_DIR / f"{item}-{digest[:12]}-{base[:12]}"  # one clone per packet and base
     bhbuilder.make_clone(root, clone, base, plan)
     register(root, clone, digest)

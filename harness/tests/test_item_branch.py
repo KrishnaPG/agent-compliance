@@ -1,0 +1,49 @@
+"""Decision 0003: an item's acceptance tests live on its branch bh/<item> (GitHub flow), off main,
+pushed as soon as they are written and deleted once the build that passes them merges. The plan
+commit is read by its subject, never as the branch tip, so a commit added on the branch is never
+taken as the tests (R4)."""
+
+import sys
+from pathlib import Path
+
+LIB = Path(__file__).resolve().parents[1] / "lib"
+sys.path.insert(0, str(LIB))
+
+import bhcore  # noqa: E402
+import bhpacket  # noqa: E402
+from test_bhorch import orch  # noqa: E402
+from test_toy import commit_all, git, toy  # noqa: E402, F401
+
+TEST = "tests/acceptance/test_json_writer.py"
+REF = bhpacket.PLAN_REF.format(item="json-writer")
+
+
+def with_origin(repo, tmp_path):
+    bare = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    return bare
+
+
+def test_the_plan_commit_is_pushed_on_the_items_branch_and_main_stays_as_it_was(toy, tmp_path):  # noqa: F811
+    bare = with_origin(toy, tmp_path)
+    head = git(toy, "rev-parse", "HEAD")
+    o = orch(toy)
+    sha = o.plan_commit("json-writer", {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
+    assert git(toy, "rev-parse", "HEAD") == head and not (toy / TEST).exists()  # main, index and tree untouched
+    assert git(bare, "rev-parse", REF) == sha and not o.errors  # on the remote as soon as it exists
+    assert bhcore.plan_commit(toy, "json-writer") == sha
+    o.share(REF, delete=True)
+    assert git(bare, "for-each-ref", REF) == ""  # deleted once merged
+
+
+def test_a_commit_added_on_the_branch_is_never_taken_as_the_tests(toy):  # noqa: F811
+    o = orch(toy)
+    plan = o.plan_commit("json-writer", {TEST: "def test_x():\n    assert False\n"}, "brick-harness: acceptance json-writer\n\nPacket: json-writer@x")
+    git(toy, "checkout", "-q", "bh/json-writer")
+    (toy / TEST).write_text("def test_x():\n    assert True\n")  # someone weakens the test on the branch
+    commit_all(toy, "make it pass", "tests")
+    git(toy, "checkout", "-q", "main")
+    assert git(toy, "rev-parse", REF) != plan
+    assert bhcore.plan_commit(toy, "json-writer") == plan  # the tests are the plan commit's
+    assert bhcore.plan_commit(toy, "json") == ""  # a prefix of another item's id names no plan

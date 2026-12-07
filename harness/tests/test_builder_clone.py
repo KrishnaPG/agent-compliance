@@ -115,6 +115,7 @@ def test_the_builder_runs_as_the_operator_with_full_permissions_on_its_items_bra
     clone = next((root / bhpacket.CLONES_DIR).iterdir())
     assert run("git", "rev-parse", "HEAD", cwd=clone).stdout.strip() == plan
     assert run("git", "rev-parse", bhpacket.PLAN_REF.format(item="toy_item"), cwd=clone).stdout.strip() == plan
+    assert run("git", "symbolic-ref", "HEAD", cwd=clone).stdout.strip() == bhpacket.PLAN_REF.format(item="toy_item")  # handed the branch
 
 
 def test_the_write_guard_teaches_a_write_outside_the_clone_and_lets_one_inside_pass(tmp_path):

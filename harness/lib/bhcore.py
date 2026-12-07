@@ -2918,33 +2918,38 @@ def _union_catalogue_into(ix: _ScratchIndex, ours: str, theirs: str, rel: str) -
     return True
 
 
-def plan_base(top: Path, item: str, sha: str) -> str:
-    """The commit ``sha`` is measured against: the item's plan commit (``bhpacket.PLAN_REF``, its
-    acceptance tests, kept off main while its build is unmerged, decision 0003) when ``sha`` is built on it and
-    it is not merged yet; else ``sha``'s merge base with the default branch. The one answer every
-    diff, overlay and alone-run of a build reads, so the plan's tests are never the builder's change."""
+def plan_commit(top: Path, item: str) -> str:
+    """The item's plan commit: the newest commit on its branch (``bhpacket.PLAN_REF``, ``bh/<item>``),
+    off the default branch, whose subject is the program's ``brick-harness: acceptance <item>``. Read
+    by subject, never as the branch tip, so a commit a builder or person adds on the branch is never
+    taken as the tests (R4). Empty when the item has no unmerged plan."""
     import bhpacket  # imports this module at load
 
-    main = default_branch(top) or "HEAD"
     ref = bhpacket.PLAN_REF.format(item=item)
-    if item and _git_ok(top, "rev-parse", "-q", "--verify", ref):
-        plan = _git(top, "rev-parse", ref + "^{commit}")
-        if _git_ok(top, "merge-base", "--is-ancestor", plan, sha) and not _git_ok(top, "merge-base", "--is-ancestor", plan, main):
-            return plan
-    return _git(top, "merge-base", sha, main)
+    if not item or not _git_ok(top, "rev-parse", "-q", "--verify", ref):
+        return ""
+    main = default_branch(top) or "HEAD"
+    subject = "^brick-harness: acceptance " + re.escape(item) + "($|:)"
+    return _git(top, "log", "-1", "--first-parent", "-E", f"--grep={subject}", "--format=%H", f"{main}..{ref}")
+
+
+def plan_base(top: Path, item: str, sha: str) -> str:
+    """The commit ``sha`` is measured against: the item's plan commit (``plan_commit``, its acceptance
+    tests, off main while its build is unmerged, decision 0003) when ``sha`` is built on it; else
+    ``sha``'s merge base with the default branch. The one answer every diff, overlay and alone-run of a
+    build reads, so the plan's tests are never the builder's change."""
+    plan = plan_commit(top, item)
+    if plan and _git_ok(top, "merge-base", "--is-ancestor", plan, sha):
+        return plan
+    return _git(top, "merge-base", sha, default_branch(top) or "HEAD")
 
 
 def _guard_source(top: Path, item: str, tip: str, sha: str) -> str:
     """What a merge's protected paths are restored from: ``tip``, with the item's unmerged plan
-    commit (``bhpacket.PLAN_REF``, the program's own commit of its acceptance tests) merged in when
-    ``sha`` is built on it, so the tests the build was measured against reach main with it."""
-    import bhpacket  # imports this module at load
-
-    ref = bhpacket.PLAN_REF.format(item=item)
-    if not _git_ok(top, "rev-parse", "-q", "--verify", ref):
-        return tip
-    plan = _git(top, "rev-parse", ref + "^{commit}")
-    if not _git_ok(top, "merge-base", "--is-ancestor", plan, sha) or _git_ok(top, "merge-base", "--is-ancestor", plan, tip):
+    commit (``plan_commit``) merged in when ``sha`` is built on it, so the tests the build was
+    measured against reach main with it."""
+    plan = plan_commit(top, item)
+    if not plan or not _git_ok(top, "merge-base", "--is-ancestor", plan, sha) or _git_ok(top, "merge-base", "--is-ancestor", plan, tip):
         return tip
     tree, unresolved = _merge_tree(top, tip, plan)
     return tree if tree and not unresolved else tip
