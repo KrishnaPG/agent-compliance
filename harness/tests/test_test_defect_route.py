@@ -230,3 +230,34 @@ def test_a_claim_chains_upstream_stage_by_stage_and_each_author_decides_its_own(
     assert any("its author kept it as written" in json.dumps(i.get("feedback")) for i in inputs(toy, "csv2json"))  # 2's decision, back to 3
     report = (toy / ".brick-harness" / "run-report.txt").read_text()
     assert f"test_defect_refused: csv2json: {OWN_ID}" in report  # 3 decided the builder's claim: kept
+
+
+def test_a_claim_past_the_correction_budget_asks_its_owner_and_the_ruling_starts_a_new_budget(toy, fake):  # noqa: F811
+    """A dead letter with an owner (andon): past ``limits.test_corrections`` the item stops with an owner
+    question, never silently. The budget is counted per packet (an SRE retry budget per input), so the
+    owner's ruling, which joins the packet, lets the next claim reach the test's author again."""
+    still = UNPASSABLE + "# still one line\n"
+    claim = {"test_defects": [{"test": OWN_ID, "kind": "unpassable", "evidence": "indent=1 prints one key per line; the test expects one line"}]}
+    fake.spec(
+        rounds_by_item={
+            "harness-test-author": {
+                "csv-reader": [{"output": ACCEPT["csv-reader"]}],
+                "json-writer": [crit("json-writer"), answer("json-writer", OWNED)],
+                "csv2json": [crit("csv2json"), answer("csv2json", UNPASSABLE), answer("csv2json", still), answer("csv2json", PRETTY)],
+            },
+            "harness-builder": {
+                "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
+                "csv2json": [{"files": {}, "output": claim}, {"files": {}, "output": claim}, {"files": {}, "output": claim}, {"files": {"src/csv2json.py": CSV2JSON}}],
+            },
+        }
+    )
+    first = orch(toy)
+    res = run(first.run(skip=["harvest"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] != "met"
+    (q,) = [q for q in res["owner_questions"] if q["id"].startswith("stuck:csv2json:")]  # the stop asks its owner
+    assert "claimed again" in q["summary"] and "indent=1 prints one key per line" in q["summary"] and "bh-answer" in q["summary"]
+    bhcore.record_answer(first.cfg, q["id"], "the test expects one line; indent=1 never prints one: correct it", "PLAN.md:7", ["unmet-after-rounds"], ["PLAN.md"], write=True)
+    commit_all(toy, "the owner's ruling")
+    res = run(orch(toy).run(skip=["harvest"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met", res["phases"]["rounds"]
+    assert (toy / "tests" / "acceptance" / "test_csv2json.py").read_text() == PRETTY  # its author corrected it, under the ruling

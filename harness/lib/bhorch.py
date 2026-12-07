@@ -1700,8 +1700,9 @@ class Orchestrator:
         and the program's own facts on the test (ISO/IEC/IEEE 29119-3), to the author, who decides by the
         spec passages first: it keeps the test (the claim is refused, the round stays spent) or corrects it
         through the one gate (``gate``: red, reviewed, published), which gives the item a new plan
-        commit and so a new round budget. Past ``limits.test_corrections`` corrections (the item's, whatever
-        test each fixed) the item stops for its owner. Returns the builder's lines and whether a test was corrected, or None when the item stops."""
+        commit and so a new round budget. Past ``limits.test_corrections`` corrections under one packet (the
+        item's, whatever test each fixed) the item stops for its owner with a question; the owner's ruling
+        changes the packet and so starts a new budget. Returns the builder's lines and whether a test was corrected, or None when the item stops."""
         root, item = self.top, packet["id"]
         try:
             cases = bhcore._cases(bhcore.read_junit(root / self.outs.get(item, "-") / "junit.xml"))
@@ -1713,7 +1714,8 @@ class Orchestrator:
         # the corrections the gate admitted on the item's branch: read from git, as admission is (one per correction, whatever it fixed)
         plan_ref = bhpacket.PLAN_REF.format(item=item)
         held = git(root, "rev-parse", "-q", "--verify", plan_ref, check=False).stdout.strip()
-        corrected = [c for c, m in (bhcore._first_parent(root, f"HEAD..{held}") if held else []) if bhcore.is_plan(item, m) and CLAIMED in m.split("\n", 1)[0]]
+        # counted per packet (SRE retry budget per input): an owner's ruling joins the packet, so its new digest starts a new budget
+        corrected = [c for c, m in (bhcore._first_parent(root, f"HEAD..{held}") if held else []) if bhcore.is_plan(item, m) and CLAIMED in m.split("\n", 1)[0] and (bhcore.trailer(m, "Packet: ") or "").endswith(f"@{digest}")]
         taught: list[str] = []
 
         def record(test: str, ok: bool, wrong: str, right: str, prevent: str) -> None:
@@ -1732,7 +1734,7 @@ class Orchestrator:
                 continue
             test = f"{path}::{c['test'].rpartition('::')[2]}"
             if len(corrected) >= self.cfg.limit("test_corrections"):  # the item's budget, whatever test is claimed
-                facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests were corrected {len(corrected)} times on its builder's claims and {test} is claimed again: its owner decides"})
+                self.stop_for_owner(item, f"its tests, corrected {len(corrected)} times on its builder's claims, with {test} claimed again", [{"error": f"{x['test']}: {x['evidence']}"} for x in claims], facts)
                 return taught, None
             routed.setdefault(path, []).append((test, case, c["evidence"], c.get("kind") or "isolation"))
         # the program's own facts on each claimed test, for its author and the record, never a verdict
