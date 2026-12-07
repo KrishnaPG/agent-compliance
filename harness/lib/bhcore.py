@@ -3015,7 +3015,7 @@ PLAN_SUBJECT = "brick-harness: acceptance {item}"
 REFUSED = "Refused-by: bh-review "  # a version of the tests the gate refused: kept on the branch, never built on
 
 
-def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", refused: list[str] | None = None) -> str:
+def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", refused: list[str] | None = None, by: str = "") -> str:
     """The one writer of a plan commit's message: the subject ``brick-harness: acceptance <item>`` (with
     ``: <note>`` for a correction), a blank line, then trailers (git-interpret-trailers): ``Packet``, and
     ``Reviewed-by`` once the gate admits it. A version the gate refused carries its findings, one ``- ``
@@ -3023,7 +3023,7 @@ def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", ref
     ``is_plan`` and ``refusal`` are its readers."""
     subject = PLAN_SUBJECT.format(item=item) + (f": {note}" if note else "")
     found = "".join(f"- {' '.join(f.split())}\n" for f in refused or [])
-    return f"{subject}\n\n" + (f"{found}\n" if refused is not None else "") + f"Packet: {packet}\n" + (f"{REVIEWED}{reviewed}\n" if reviewed else "") + (f"{REFUSED}{len(refused)}\n" if refused is not None else "")
+    return f"{subject}\n\n" + (f"{found}\n" if refused is not None else "") + f"Packet: {packet}\n" + (f"{REVIEWED}{reviewed}\n" if reviewed else "") + (f"{REFUSED}{by or 'unknown'}\n" if refused is not None else "")
 
 
 def refusal(message: str) -> list[str] | None:

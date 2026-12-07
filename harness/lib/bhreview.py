@@ -341,7 +341,8 @@ def sarif(
             "ruleId": rule,
             "level": LEVEL.get(f.get("severity", ""), "warning"),
             "message": {"text": _teach(rule, wrong, right, ref)[:chars]},
-            "properties": {k: f[k] for k in ("severity", "evidence", "severity_reason") if k in f},
+            # the finding whole beside its capped teaching line: a defect report keeps its evidence (ISO/IEC/IEEE 29119-3)
+            "properties": {k: f[k] for k in ("severity", "evidence", "severity_reason", "summary") if k in f},
         }
         file, _, line = (f.get("where") or "").partition(":")
         if file:
@@ -415,6 +416,18 @@ def recorded_admission(out: Path, item: str, sha: str) -> dict[str, Any]:
     0 tokens. No recorded review: admitted on its tests, as a build with no trigger is."""
     path = out / item / f"review-{sha[:12]}.sarif"
     return admission(json.loads(path.read_text()) if path.is_file() else None)
+
+
+def whole(log: dict[str, Any]) -> list[str]:
+    """The error-level results (critical or major) whole: location, rule and the reviewer's full summary,
+    for a reader that must judge them (the test author at the gate), never cut to a prompt line."""
+    out = []
+    for r in log["runs"][0]["results"]:
+        if r["level"] == "error":
+            where = r.get("locations", [{}])[0].get("physicalLocation", {})
+            at, line = where.get("artifactLocation", {}).get("uri", ""), where.get("region", {}).get("startLine")
+            out.append(f"{at}{f':{line}' if line else ''} [{r.get('ruleId', 'review')}] {r.get('properties', {}).get('summary') or r['message']['text']}".strip())
+    return out
 
 
 def errors(log: dict[str, Any]) -> list[str]:

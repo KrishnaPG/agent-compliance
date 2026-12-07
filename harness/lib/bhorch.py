@@ -1223,7 +1223,8 @@ class Orchestrator:
         adm = bhreview.admission(log)
         if log is None or (not adm["admitted"] and not adm["blocking"]):
             return ["the review of the tests did not run"], digest
-        return ([] if adm["admitted"] else adm["blocking"]), digest
+        # its author judges each finding against the spec, so it gets them whole, never a prompt line
+        return ([] if adm["admitted"] else bhreview.whole(log) or adm["blocking"]), digest
 
     async def commit_tests(
         self, packet: dict[str, Any], digest: str, files: dict[str, str], note: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
@@ -1261,13 +1262,14 @@ class Orchestrator:
             self.share(ref, lease=old if superseded else "")
 
         feedback, met = self.red_on_branch(packet, facts, at=cand)
+        rdig = "red-run"  # what refused it: the red run, or the review's digest
         if not feedback and met and red:  # passes with no build: it no longer checks the item's change
             feedback = [{"id": p, "error": f"the corrected {p} lets every criterion of {item} pass with no build -> keep each criterion's check; correct only what the spec passage says is wrong"} for p in files]
         if not feedback:
             blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by)
             feedback = [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking]
         if feedback:  # refused: kept on the branch with its findings (a draft), so a later run resumes from it
-            publish(bhcore.plan_message(item, packet_id, note, refused=[str(f.get("error", "")) for f in feedback]))
+            publish(bhcore.plan_message(item, packet_id, note, refused=[str(f.get("error", "")) for f in feedback], by=rdig))
             return feedback, False
         publish(bhcore.plan_message(item, packet_id, note, reviewed=rdig))
         return [], met
