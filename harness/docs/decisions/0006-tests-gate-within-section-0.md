@@ -128,7 +128,8 @@ The judge's objections, each adopted:
 - **One loop.** `Orchestrator.rounds` is the one author loop of stages 2 to 4 and of a claim's answer:
   - author, then validate, then back to the same author or forward;
   - a status ends a stage: `waiting` on an upstream claim, `unmet` when a job did not finish;
-  - a spent budget is reported by its caller.
+  - a spent budget is reported by its caller;
+  - the budget counts the author's own attempts (an SRE retry budget counts retries): an outcome found as it is, judged again after its upstream changed, is validated first without taking a round from its author *(added, 3.1.2: fr8x gh-179 stopped after one author round)*.
 - **Claims chain upstream, stage by stage.** A builder's test defect goes to the test writer (4 → 3), whose criteria defect goes to the criteria author (3 → 2), whose spec gap goes to the owner (2 → 1). Each decision comes back to its claimant.
 - **Stage 1 holds.** An unanswered owner question holds an item when it cites a line of a passage the item's packet cites, whoever raised it (the gaps reader, a criteria author). No agent job runs on the item before the answer.
 - **A downstream outcome holds only for its upstream.** Admitted tests hold only for the packet they were judged with (their plan commit's `Packet` digest), and admitted criteria only while the packet's last commit is their gate's. An answer that joins the packet sends both through their gates again, as they are, before any author is asked.

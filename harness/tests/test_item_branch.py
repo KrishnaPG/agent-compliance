@@ -340,3 +340,22 @@ def test_a_trace_to_a_ruling_passes_and_a_stray_trace_names_every_valid_target()
     out = bhorch.Orchestrator.untraced(packet)
     assert len(out) == 1 and "x-AC3" in out[0], out
     assert "docs/spec.md:3-5" in out[0] and "D-1" in out[0], out[0]
+
+
+def test_judging_an_outcome_found_as_it_is_never_takes_a_round_from_its_author():
+    """A retry budget counts the author's own attempts (SRE): criteria found in the packet (an older run's,
+    judged again after a ruling joined) are validated first, and their author still gets every round
+    (fr8x gh-179 stopped after one author round, its first spent judging criteria it had not written)."""
+    import asyncio
+
+    calls: list[int] = []
+
+    async def author(rnd, feedback):
+        calls.append(rnd)
+        return {"w": rnd}
+
+    async def validate(work):
+        return [] if work == {"w": 2} else [{"id": "x", "error": "bad"}]
+
+    st, work = asyncio.run(bhorch.Orchestrator.rounds(None, "x", 2, author, validate, [], [], {"w": "found"}))
+    assert (st, work, calls) == ("admitted", {"w": 2}, [1, 2])

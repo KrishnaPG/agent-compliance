@@ -1237,11 +1237,13 @@ class Orchestrator:
         the stage (``waiting`` on an upstream claim, ``unmet``); ``validate(work)`` returns the findings (none:
         ``admitted``) or such a status. ``budget``: a count, or what is left of one kept elsewhere (the
         builder's, per plan commit); spent, the stage returns ``spent`` and its last findings, and its caller
-        stops the item for its owner (``stop_for_owner``)."""
+        stops the item for its owner (``stop_for_owner``). ``work``: an outcome found as it is (written before,
+        never judged with today's upstream), validated first; the budget counts the author's own attempts only
+        (an SRE retry budget counts retries), so judging what was found never takes a round from its author."""
         rnd = 0
-        while (budget() if callable(budget) else budget - rnd) > 0:
-            rnd += 1
+        while work is not None or (budget() if callable(budget) else budget - rnd) > 0:
             if work is None:
+                rnd += 1
                 work = await author(rnd, feedback)
                 if isinstance(work, str):
                     return work, None
@@ -1250,7 +1252,7 @@ class Orchestrator:
                 return feedback, work
             if not feedback:
                 return "admitted", work
-            facts += [{"kind": "gate_refused", "item": item, "detail": f"round {rnd}: {f.get('id')}: {str(f.get('error', ''))[:400]}"} for f in feedback[:5] if isinstance(f, dict)]  # why, in the run's report
+            facts += [{"kind": "gate_refused", "item": item, "detail": f"round {rnd or 'as found'}: {f.get('id')}: {str(f.get('error', ''))[:400]}"} for f in feedback[:5] if isinstance(f, dict)]  # why, in the run's report
             work = None
         return "spent", feedback  # the last findings, for the owner's question
 
