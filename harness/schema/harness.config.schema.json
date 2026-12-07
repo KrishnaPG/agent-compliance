@@ -405,6 +405,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "Times an item's tests may be corrected on its builder's claims, across all its tests (default 1); past it the item stops for its owner (decision 0005)."
+        },
+        "gate_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Rounds of one run in which the test author answers the gate's findings on the item's tests (default 2); a refused version stays on the item's branch with its findings, and the next run resumes from it (decision 0005)."
         }
       }
     },

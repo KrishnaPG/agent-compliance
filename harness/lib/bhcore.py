@@ -152,7 +152,7 @@ class InputError(HarnessError):
 # Output limits (config ``limits``): they bound what is printed per call, never
 # what is measured.
 SUMMARY_CAP = 25  # rows a printed summary or a report lists; the full data is in the state dict
-LIMIT_DEFAULTS = {"packet_rules": 15, "tracker_read": 200, "known_issues": 100, "review_rounds": 1, "test_corrections": 1}
+LIMIT_DEFAULTS = {"packet_rules": 15, "tracker_read": 200, "known_issues": 100, "review_rounds": 1, "test_corrections": 1, "gate_rounds": 2}
 
 
 # ---------------------------------------------------------------- schema validation
@@ -3012,12 +3012,25 @@ AWAITING = "Awaiting-build: "  # the trailer of the program's merge of a build a
 PLAN_SUBJECT = "brick-harness: acceptance {item}"
 
 
-def plan_message(item: str, packet: str, note: str = "", reviewed: str = "") -> str:
+REFUSED = "Refused-by: bh-review "  # a version of the tests the gate refused: kept on the branch, never built on
+
+
+def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", refused: list[str] | None = None) -> str:
     """The one writer of a plan commit's message: the subject ``brick-harness: acceptance <item>`` (with
     ``: <note>`` for a correction), a blank line, then trailers (git-interpret-trailers): ``Packet``, and
-    ``Reviewed-by`` once the gate admits it. ``is_plan`` is its one reader."""
+    ``Reviewed-by`` once the gate admits it. A version the gate refused carries its findings, one ``- ``
+    line each, and ``Refused-by`` (a draft, as a draft pull request: durable, pushed, never built on).
+    ``is_plan`` and ``refusal`` are its readers."""
     subject = PLAN_SUBJECT.format(item=item) + (f": {note}" if note else "")
-    return f"{subject}\n\nPacket: {packet}\n" + (f"{REVIEWED}{reviewed}\n" if reviewed else "")
+    found = "".join(f"- {' '.join(f.split())}\n" for f in refused or [])
+    return f"{subject}\n\n" + (f"{found}\n" if refused is not None else "") + f"Packet: {packet}\n" + (f"{REVIEWED}{reviewed}\n" if reviewed else "") + (f"{REFUSED}{len(refused)}\n" if refused is not None else "")
+
+
+def refusal(message: str) -> list[str] | None:
+    """The gate's findings on a refused version (``plan_message``), or None when it was not refused."""
+    if REFUSED not in message:
+        return None
+    return [ln[2:] for ln in message.split("\n") if ln.startswith("- ")]
 
 
 def is_plan(item: str, message: str) -> bool:
@@ -3054,8 +3067,10 @@ def admitted(top: Path, plan: str) -> bool:
 
 
 def plan_commit(top: Path, item: str) -> str:
-    """The item's plan commit: the newest commit on its branch (``bhpacket.PLAN_REF``, ``bh/<item>``),
-    off the default branch, whose subject is the program's ``brick-harness: acceptance <item>``. Read
+    """The item's plan commit: the newest admitted commit on its branch (``bhpacket.PLAN_REF``,
+    ``bh/<item>``), off the default branch, whose subject is the program's ``brick-harness: acceptance
+    <item>`` (``is_plan``); the newest such draft when none is admitted yet (a refused version, or an
+    older release's unreviewed plan, which only the gate reads). Read
     by subject, never as the branch tip, so a commit a builder or person adds on the branch is never
     taken as the tests (R4). Empty when the item has no unmerged plan."""
     import bhpacket  # imports this module at load
@@ -3063,7 +3078,9 @@ def plan_commit(top: Path, item: str) -> str:
     ref = bhpacket.PLAN_REF.format(item=item)
     if not item or not _git_ok(top, "rev-parse", "-q", "--verify", ref):
         return ""
-    return next((sha for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{ref}") if is_plan(item, body)), "")
+    plans = [(sha, body) for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{ref}") if is_plan(item, body)]
+    # the newest admitted one, which every build, budget and merge reads; else the newest draft
+    return next((sha for sha, body in plans if REVIEWED in body), plans[0][0] if plans else "")
 
 
 def plan_base(top: Path, item: str, sha: str) -> str:

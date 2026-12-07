@@ -94,3 +94,30 @@ def test_a_plan_an_older_release_left_unreviewed_passes_the_gate_whole_and_is_bu
     diff = json.loads(open(gate["stdin"].split("Input file (read it first; it names every other path): ")[1].split()[0]).read())["diff"]
     assert old[:12] not in diff  # reviewed from main, never as an empty diff over the old commit
     assert (toy / test).read_text() == ACCEPT["json-writer"]["test_code"] and (toy / "src" / "json_writer.py").exists()  # merged
+
+
+GATE_FINDING = {"summary": "AC1 searches the source for a string -> assert the behaviour . prevent: test what the spec requires", "rule": "tests-match-spec", "severity": "S2", "evidence": "reproduced", "where": "tests/acceptance/test_json_writer.py:9"}
+
+
+def test_a_refused_version_stays_on_the_branch_and_the_next_run_resumes_from_its_findings(toy, fake):  # noqa: F811
+    """Draft pull request: a version the gate refused is kept, pushed and never built on; the next run's
+    author starts from it and its findings, so no run repeats a review of the same version."""
+    fake.spec(
+        outputs={"harness-reviewer": {"findings": []}},
+        outputs_by_item={"harness-test-author": ACCEPT},
+        files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
+        rounds_by_item={"harness-reviewer": {"json-writer": [{"output": {"findings": [GATE_FINDING]}}] * 2 + [{"output": {"findings": []}}]}},
+    )
+    first = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in first["phases"]["rounds"]} == {"json-writer": "stuck"}
+    draft = bhcore.plan_commit(toy, "json-writer")
+    msg = git(toy, "log", "-1", "--format=%B", draft)
+    assert not bhcore.admitted(toy, draft) and bhcore.refusal(msg) and "searches the source" in bhcore.refusal(msg)[0]
+    assert "builder" not in [j.get("role") for j in first["jobs"]]  # never built on
+    second = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in second["phases"]["rounds"]} == {"json-writer": "met"}
+    jobs = [j.get("job") or j.get("role") or j.get("step") for j in second["jobs"] if j.get("item") == "json-writer"]
+    assert jobs[0] == "test_author", jobs  # straight to its author: the refused version is not reviewed again
+    found = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
+    resumed = [i for i in found if i.get("task") == "test_author" and i.get("item") == "json-writer" and any("searches the source" in str(f.get("error")) for f in i.get("feedback") or [])]
+    assert resumed and resumed[-1]["test_code"].strip() == git(toy, "show", f"{draft}:{TEST}").strip()  # from the refused version

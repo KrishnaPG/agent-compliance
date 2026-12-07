@@ -1252,19 +1252,24 @@ class Orchestrator:
         tip = tip or self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)  # a defect's tests sit on the build they fix
         packet_id = bhpacket.trailer(packet, digest)
         cand = bhcore.commit_on_ref(root, None, tip, files, bhcore.plan_message(item, packet_id, note))
+        tree = git(root, "rev-parse", f"{cand}^{{tree}}").stdout.strip()
+
+        def publish(message: str) -> None:  # the branch moves only here, admitted or refused (Single-Writer)
+            final = git(root, "commit-tree", tree, "-p", tip, "-m", message).stdout.strip()
+            git(root, "update-ref", ref, final)
+            superseded = old and git(root, "merge-base", "--is-ancestor", old, final, check=False).returncode
+            self.share(ref, lease=old if superseded else "")
+
         feedback, met = self.red_on_branch(packet, facts, at=cand)
         if not feedback and met and red:  # passes with no build: it no longer checks the item's change
             feedback = [{"id": p, "error": f"the corrected {p} lets every criterion of {item} pass with no build -> keep each criterion's check; correct only what the spec passage says is wrong"} for p in files]
-        if feedback:
+        if not feedback:
+            blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by)
+            feedback = [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking]
+        if feedback:  # refused: kept on the branch with its findings (a draft), so a later run resumes from it
+            publish(bhcore.plan_message(item, packet_id, note, refused=[str(f.get("error", "")) for f in feedback]))
             return feedback, False
-        blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by)
-        if blocking:
-            return [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking], False
-        tree = git(root, "rev-parse", f"{cand}^{{tree}}").stdout.strip()
-        final = git(root, "commit-tree", tree, "-p", tip, "-m", bhcore.plan_message(item, packet_id, note, reviewed=rdig)).stdout.strip()
-        git(root, "update-ref", ref, final)
-        superseded = old and git(root, "merge-base", "--is-ancestor", old, final, check=False).returncode
-        self.share(ref, lease=old if superseded else "")
+        publish(bhcore.plan_message(item, packet_id, note, reviewed=rdig))
         return [], met
 
     def carry_build(self, item: str) -> str:
@@ -1350,8 +1355,13 @@ class Orchestrator:
         admitted = bool(plan) and bhcore.admitted(root, plan)
         code = self.plan_file(item, test_path) if plan and not admitted else None
         feedback: list[dict[str, Any]] = []
+        found = bhcore.refusal(git(root, "log", "-1", "--format=%B", plan).stdout) if plan and not admitted else None
+        if found is not None:  # the gate refused this version on an earlier run: its author answers those findings first
+            feedback = [{"id": test_path, "error": f} for f in found]
         last_code, met, rnd = code, False, 0
-        for rnd in [] if admitted else rounds:
+        if found is not None:
+            code = None
+        for rnd in [] if admitted else range(1, self.cfg.limit("gate_rounds") + 1):
             if code is None:
                 core = {
                     "task": job,
@@ -1387,7 +1397,7 @@ class Orchestrator:
         if admitted:  # the criteria reach main once judged with their tests; the tests stay on the item's branch
             self.commit(f"packet {item}")
         if not admitted:
-            facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests did not pass their gate (red by assertion, reviewed against their spec) after {rnd} rounds"})
+            facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests did not pass their gate (red by assertion, reviewed against their spec) in {rnd} rounds; the last version is on {bhpacket.PLAN_REF.format(item=item)} with its findings, and the next run resumes from it"})
             return "stuck"
         if met:  # the acceptance tests pass at the admitted plan commit: built before, nothing to build
             self.program_step("measurer", item, datetime.now(UTC), digest, 0)  # the measurer's verdict: met at the plan

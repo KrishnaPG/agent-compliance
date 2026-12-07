@@ -110,3 +110,6 @@ def test_the_plan_message_reader_reads_exactly_what_its_writer_writes():
     for msg in (bhcore.plan_message("gh-1", "gh-1@d"), bhcore.plan_message("gh-1", "gh-1@d", "the tests of gh-2 corrected"), bhcore.plan_message("gh-1", "gh-1@d", reviewed="r")):
         assert bhcore.is_plan("gh-1", msg) and not bhcore.is_plan("gh-10", msg) and not bhcore.is_plan("gh", msg)
     assert not bhcore.is_plan("gh-1", "wip by hand\n\nbrick-harness: acceptance gh-1\n")  # never read from the body
+    refused = bhcore.plan_message("gh-1", "gh-1@d", refused=["AC4 greps the source -> assert the behaviour", "two\nlines"])
+    assert bhcore.is_plan("gh-1", refused) and bhcore.refusal(refused) == ["AC4 greps the source -> assert the behaviour", "two lines"]
+    assert bhcore.refusal(bhcore.plan_message("gh-1", "gh-1@d", reviewed="r")) is None and bhcore.REVIEWED not in refused
