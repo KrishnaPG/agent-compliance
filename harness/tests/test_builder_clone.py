@@ -107,8 +107,10 @@ def test_the_builder_runs_as_the_operator_with_full_permissions_on_its_items_bra
     monkeypatch.setenv("ATDD_MODEL_LOG", str(log))
     code, out, err = bhpacket.step("launch_builder", root, "toy_item")
     assert code == 0, err
-    argv = json.loads(log.read_text().splitlines()[-1])["argv"]
+    launched = json.loads(log.read_text().splitlines()[-1])
+    argv = launched["argv"]
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+    assert launched["path"].split(os.pathsep)[0] == str(PLUGIN / "bin")  # its bh is this plugin's, not the caller's
     assert "--settings" not in argv and "--allowedTools" not in argv
     clone = next((root / bhpacket.CLONES_DIR).iterdir())
     assert run("git", "rev-parse", "HEAD", cwd=clone).stdout.strip() == plan

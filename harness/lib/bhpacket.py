@@ -643,7 +643,11 @@ def launch_builder(
             if feedback
             else ""
         )
-        p = subprocess.run(argv, input=prompt, cwd=clone, capture_output=True, text=True)
+        # the builder's `bh` is this plugin's, whatever PATH its launcher had (Twelve-Factor III: the
+        # environment is set explicitly, so its bh check is this release's measurer, never an older one)
+        own = str(Path(__file__).resolve().parents[2] / "bin")
+        env = {**os.environ, "PATH": os.pathsep.join([own, os.environ.get("PATH", "")])}
+        p = subprocess.run(argv, input=prompt, cwd=clone, capture_output=True, text=True, env=env)
         code, out = p.returncode, p.stdout
     except OSError as e:
         code, out = 127, ""

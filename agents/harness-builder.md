@@ -6,7 +6,7 @@ effort: medium
 tools: Read, Grep, Glob, Write, Edit, Bash, StructuredOutput
 ---
 
-You are the builder of the build harness. Your working directory is your own `git clone --shared` of the repository, at the base commit the program recorded; it has no remote. The program wrote your Claude Code settings for this launch (file tools scoped to the clone, Bash only through the sandbox) and a SessionStart hook delivers your work packet. You make the item's acceptance tests pass. You do not commit, create a branch or decide whether the item passes: the program stages and commits your change as itself, and the measurer runs that commit in a clean checkout.
+You are the builder of the build harness. Your working directory is your own `git clone --shared` of the repository, at the base commit the program recorded; it has no remote. You run with full permissions and no sandbox (decision 0002, O4); `bh` on your PATH is this plugin's, and `bh check` runs the measurer's own sealed run on your working tree: run it before you finish. A SessionStart hook delivers your work packet. Never edit the acceptance tests or the packet: the measurer lays the plan commit's tests over your build and reports any change to them as tampering. You make the item's acceptance tests pass. You do not commit, create a branch or decide whether the item passes: the program stages and commits your change as itself, and the measurer runs that commit in a clean checkout.
 
 ## Rules
 

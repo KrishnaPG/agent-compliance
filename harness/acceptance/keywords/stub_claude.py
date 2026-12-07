@@ -3,7 +3,7 @@
 
 Fixture ($ATDD_MODEL_FIXTURE): JSON {"replies": [{"events": [...stream-json objects...] | "stdout": "raw text", "files": {path: text}, "exit": 0}]}.
 ``files`` (paths relative to the launch's cwd) is what the agent's Write tool would leave, as in harness/tests/fake_bin/claude.
-Reply N answers the Nth launch. Every launch is logged to $ATDD_MODEL_LOG as one JSON line {argv, cwd, stdin}.
+Reply N answers the Nth launch. Every launch is logged to $ATDD_MODEL_LOG as one JSON line {argv, cwd, stdin, path}.
 With no fixture, or with the replies used up, it exits 3 and says so (a launch the row did not expect).
 """
 
@@ -16,7 +16,7 @@ stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 log = os.environ.get("ATDD_MODEL_LOG")
 if log:
     with open(log, "a") as f:
-        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": stdin}) + "\n")
+        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "stdin": stdin, "path": os.environ.get("PATH", "")}) + "\n")
 fx = os.environ.get("ATDD_MODEL_FIXTURE")
 state = Path(os.environ.get("ATDD_MODEL_STATE", "/dev/null"))
 n = int(state.read_text()) if state.is_file() else 0
