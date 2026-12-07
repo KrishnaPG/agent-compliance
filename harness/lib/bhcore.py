@@ -3009,20 +3009,42 @@ REVIEWED = "Reviewed-by: bh-review "  # the trailer the one gate writes into a p
 AWAITING = "Awaiting-build: "  # the trailer of the program's merge of a build awaiting entry into a defect's base
 
 
+PLAN_SUBJECT = "brick-harness: acceptance {item}"
+
+
+def plan_message(item: str, packet: str, note: str = "", reviewed: str = "") -> str:
+    """The one writer of a plan commit's message: the subject ``brick-harness: acceptance <item>`` (with
+    ``: <note>`` for a correction), a blank line, then trailers (git-interpret-trailers): ``Packet``, and
+    ``Reviewed-by`` once the gate admits it. ``is_plan`` is its one reader."""
+    subject = PLAN_SUBJECT.format(item=item) + (f": {note}" if note else "")
+    return f"{subject}\n\nPacket: {packet}\n" + (f"{REVIEWED}{reviewed}\n" if reviewed else "")
+
+
+def is_plan(item: str, message: str) -> bool:
+    """Whether a commit message (or subject) is the program's plan commit of ``item``: read from its
+    subject line only, as ``plan_message`` writes it."""
+    subject, base = message.strip().split("\n", 1)[0], PLAN_SUBJECT.format(item=item)
+    return subject == base or subject.startswith(base + ": ")
+
+
+def _first_parent(top: Path, rng: str) -> list[tuple[str, str]]:
+    """(sha, message) of the first-parent commits in ``rng``, newest first."""
+    out = _git(top, "log", "--first-parent", "--format=%H\x1f%B\x1e", rng)
+    return [(a.strip(), b) for a, b in (c.split("\x1f", 1) for c in out.split("\x1e") if c.strip())]
+
+
 def gate_base(top: Path, item: str, tip: str) -> tuple[str, list[str]]:
     """Where the gate builds an item's next plan commit on its branch (decision 0005, Single-Writer): the
     newest admitted point below ``tip`` (a plan commit with its review's verdict, or the program's merge
     of an awaiting build), else empty. Above it, the program's own unadmitted plan commits (an older
     release's, or a crash's) are superseded: the candidate replaces them and its review reads their whole
     change from that base. Returns (base, foreign): every other commit above it, which the gate refuses."""
-    main = default_branch(top) or "HEAD"
-    plan = re.compile("^brick-harness: acceptance " + re.escape(item) + "($|:)")
     foreign = []
-    for sha, body in (c.split("\x1f", 1) for c in _git(top, "log", "--first-parent", "--format=%H\x1f%B\x1e", f"{main}..{tip}").split("\x1e") if c.strip()):
+    for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{tip}"):
         if REVIEWED in body or AWAITING in body:
-            return sha.strip(), foreign
-        if not plan.match(body.strip().split("\n", 1)[0]):  # the subject line, as plan_commit's grep reads it
-            foreign.append(sha.strip())
+            return sha, foreign
+        if not is_plan(item, body):
+            foreign.append(sha)
     return "", foreign
 
 
@@ -3041,9 +3063,7 @@ def plan_commit(top: Path, item: str) -> str:
     ref = bhpacket.PLAN_REF.format(item=item)
     if not item or not _git_ok(top, "rev-parse", "-q", "--verify", ref):
         return ""
-    main = default_branch(top) or "HEAD"
-    subject = "^brick-harness: acceptance " + re.escape(item) + "($|:)"
-    return _git(top, "log", "-1", "--first-parent", "-E", f"--grep={subject}", "--format=%H", f"{main}..{ref}")
+    return next((sha for sha, body in _first_parent(top, f"{default_branch(top) or 'HEAD'}..{ref}") if is_plan(item, body)), "")
 
 
 def plan_base(top: Path, item: str, sha: str) -> str:

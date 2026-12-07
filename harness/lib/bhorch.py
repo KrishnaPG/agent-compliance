@@ -63,6 +63,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import bhbuilder
 import bhcore
 import bhinfer
 import bhintake
@@ -97,6 +98,7 @@ ROLE = {  # job -> jobs[*].role
 READ_ONLY_BASH = ["Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(bh rule:*)"]  # bh rule: a rule in full (QBC-105 iii)
 REMEASURE = ("unmeasured", "stale", "conflict", "met-uncommitted")  # no current measurement
 DEFAULT_JOB_USD = 2.0
+CLAIMED = "corrected on its builder's claim"  # the note of a plan commit made on a claim (``bhcore.plan_message``)
 MISSED = ("red", "red_by_error", "tampered")  # the measurer facts of a missed check; tampering teaches too (P5)
 SETUP_COMMIT = (  # Conventional Commits 1.0.0: build = build system and dev dependencies
     "build(setup): add the files the harness setup wrote\n\n"
@@ -1224,7 +1226,7 @@ class Orchestrator:
         return ([] if adm["admitted"] else adm["blocking"]), digest
 
     async def commit_tests(
-        self, packet: dict[str, Any], digest: str, files: dict[str, str], subject: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
+        self, packet: dict[str, Any], digest: str, files: dict[str, str], note: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
     ) -> tuple[list[dict[str, Any]], bool]:
         """The one gate every change to an item's tests passes (decision 0005), whoever asked for it (the
         first authoring, a review's finding, a builder's claim): (1) every file must be the test author's
@@ -1248,8 +1250,8 @@ class Orchestrator:
             if foreign_commits:  # the branch's one writer is this gate (Single-Writer): nothing else is built on
                 return [{"id": ref, "error": f"{ref} holds commits the gate did not write ({', '.join(c[:12] for c in foreign_commits[:3])}) -> move them to a branch of their own; the item's branch is the harness's . decision 0005"}], False
         tip = tip or self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)  # a defect's tests sit on the build they fix
-        trailer = f"Packet: {bhpacket.trailer(packet, digest)}"
-        cand = bhcore.commit_on_ref(root, None, tip, files, f"{subject}\n\n{trailer}")
+        packet_id = bhpacket.trailer(packet, digest)
+        cand = bhcore.commit_on_ref(root, None, tip, files, bhcore.plan_message(item, packet_id, note))
         feedback, met = self.red_on_branch(packet, facts, at=cand)
         if not feedback and met and red:  # passes with no build: it no longer checks the item's change
             feedback = [{"id": p, "error": f"the corrected {p} lets every criterion of {item} pass with no build -> keep each criterion's check; correct only what the spec passage says is wrong"} for p in files]
@@ -1259,7 +1261,7 @@ class Orchestrator:
         if blocking:
             return [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking], False
         tree = git(root, "rev-parse", f"{cand}^{{tree}}").stdout.strip()
-        final = git(root, "commit-tree", tree, "-p", tip, "-m", f"{subject}\n\n{trailer}\n{bhcore.REVIEWED}{rdig}").stdout.strip()
+        final = git(root, "commit-tree", tree, "-p", tip, "-m", bhcore.plan_message(item, packet_id, note, reviewed=rdig)).stdout.strip()
         git(root, "update-ref", ref, final)
         superseded = old and git(root, "merge-base", "--is-ancestor", old, final, check=False).returncode
         self.share(ref, lease=old if superseded else "")
@@ -1286,10 +1288,10 @@ class Orchestrator:
                 own[path] = None if st.startswith("D") else git(root, "show", f"{built}:{path}").stdout
         if not own:
             return plan
-        # the builder's work, so it carries the packet's trailer as every build commit does: a round that adds
-        # nothing over it is measured as this item's build (bhbuilder.commit_message)
+        # the builder's work, in the one build message (its Packet trailer): a round that adds nothing over it
+        # is measured as this item's build
         digest = bhpacket.custody_digest(root, item) or ""
-        return bhcore.commit_on_ref(root, None, plan, own, f"feat({item}): the last build carried onto its plan\n\nPacket: {bhpacket.trailer(packet, digest)}\n")
+        return bhcore.commit_on_ref(root, None, plan, own, bhbuilder.commit_message(packet, digest))
 
     def share(self, ref: str, delete: bool = False, lease: str = "") -> None:
         """Push the item's branch to ``origin``, or delete it there once merged (GitHub flow); a project
@@ -1376,7 +1378,7 @@ class Orchestrator:
                 digest = bhpacket.custody_store(root, raw)
                 self.stamp(j, packet_sha256=digest)
                 code = j["output"]["test_code"]
-            feedback, met = await self.commit_tests(packet, digest, {test_path: code}, f"brick-harness: acceptance {item}", facts)
+            feedback, met = await self.commit_tests(packet, digest, {test_path: code}, "", facts)
             if not feedback:
                 admitted = True
                 break
@@ -1505,7 +1507,9 @@ class Orchestrator:
         files = git(root, "ls-tree", "-r", "--name-only", build, check=False).stdout.split()
         accept = packet.get("verifier", {}).get("acceptance_paths") or [bhpacket.acceptance_file(packet)]
         # the corrections the gate admitted on the item's branch: read from git, as admission is (one per correction, whatever it fixed)
-        corrected = git(root, "log", "--format=%H", "--grep", "corrected on its builder's claim", f"HEAD..{bhpacket.PLAN_REF.format(item=item)}", check=False).stdout.split()
+        plan_ref = bhpacket.PLAN_REF.format(item=item)
+        held = git(root, "rev-parse", "-q", "--verify", plan_ref, check=False).stdout.strip()
+        corrected = [c for c, m in (bhcore._first_parent(root, f"HEAD..{held}") if held else []) if bhcore.is_plan(item, m) and CLAIMED in m.split("\n", 1)[0]]
         taught: list[str] = []
 
         def record(test: str, ok: bool, wrong: str, right: str, prevent: str) -> None:
@@ -1558,7 +1562,7 @@ class Orchestrator:
                 for t, _, _, _ in tests:
                     record(t, False, f"{t}: {why}", "make the failing tests pass in your owned paths", "claim a test only when its spec passage says otherwise")
                 continue
-            feedback, _ = await self.commit_tests(packet, digest, {path: j["output"]["test_code"]}, f"brick-harness: acceptance {item}: the tests of {gov['id']} corrected on its builder's claim ({path})", facts, judge_by=gov, red=True)
+            feedback, _ = await self.commit_tests(packet, digest, {path: j["output"]["test_code"]}, f"the tests of {gov['id']} {CLAIMED} ({path})", facts, judge_by=gov, red=True)
             if feedback:  # the correction did not pass the gate: the owner decides between the author and its reviewer
                 facts.append({"kind": "stuck", "item": item, "detail": f"the correction of {path} did not pass the gate: " + "; ".join(str(f.get("error", "")) for f in feedback)[:300]})
                 return taught, None

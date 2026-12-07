@@ -68,9 +68,9 @@ def test_one_resolver_names_a_claimed_file_and_its_bare_module_case():
 
 def test_admission_is_read_from_the_plan_commit_itself(toy):  # noqa: F811
     head = git(toy, "rev-parse", "HEAD")
-    plain = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x")
+    plain = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, bhcore.plan_message("x", "x@d"))
     assert not bhcore.admitted(toy, plain)
-    reviewed = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, f"brick-harness: acceptance x\n\nPacket: x@d\n{bhcore.REVIEWED}abc")
+    reviewed = bhcore.commit_on_ref(toy, "refs/heads/bh/x", head, {"tests/acceptance/test_x.py": "def test_x():\n    assert 0\n"}, bhcore.plan_message("x", "x@d", reviewed="abc"))
     assert bhcore.admitted(toy, reviewed) and bhcore.plan_commit(toy, "x") == reviewed
 
 
@@ -97,9 +97,16 @@ def test_the_gate_supersedes_its_own_unadmitted_plan_and_refuses_anything_else(t
     """A plan commit an older release wrote without a review is superseded (its whole change reviewed
     from the last admitted point); a commit the program did not write is refused (Single-Writer)."""
     head, ref, f = git(toy, "rev-parse", "HEAD"), "refs/heads/bh/x", "tests/acceptance/test_x.py"
-    old = bhcore.commit_on_ref(toy, ref, head, {f: "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x\n\nPacket: x@d")  # as an older release wrote it
+    old = bhcore.commit_on_ref(toy, ref, head, {f: "def test_x():\n    assert 0\n"}, bhcore.plan_message("x", "x@d"))  # not yet admitted (as 2.4.0 left one)
     assert bhcore.gate_base(toy, "x", old) == ("", [])  # nothing admitted: the candidate starts from main
-    ok = bhcore.commit_on_ref(toy, ref, old, {f: "def test_x():\n    assert 1 == 0\n"}, f"brick-harness: acceptance x\n\n{bhcore.REVIEWED}d")
+    ok = bhcore.commit_on_ref(toy, ref, old, {f: "def test_x():\n    assert 1 == 0\n"}, bhcore.plan_message("x", "x@d", reviewed="d"))
     assert bhcore.gate_base(toy, "x", ok) == (ok, [])
     hand = bhcore.commit_on_ref(toy, ref, ok, {"src/a.py": "A = 1\n"}, "wip by hand")
     assert bhcore.gate_base(toy, "x", hand) == (ok, [hand])
+
+
+def test_the_plan_message_reader_reads_exactly_what_its_writer_writes():
+    """Round trip (one writer, one reader): every message plan_message writes is a plan of its item only."""
+    for msg in (bhcore.plan_message("gh-1", "gh-1@d"), bhcore.plan_message("gh-1", "gh-1@d", "the tests of gh-2 corrected"), bhcore.plan_message("gh-1", "gh-1@d", reviewed="r")):
+        assert bhcore.is_plan("gh-1", msg) and not bhcore.is_plan("gh-10", msg) and not bhcore.is_plan("gh", msg)
+    assert not bhcore.is_plan("gh-1", "wip by hand\n\nbrick-harness: acceptance gh-1\n")  # never read from the body
