@@ -4,9 +4,9 @@
 # dependencies = []
 # ///
 """SG-01, PreToolUse on Edit and Write: the builder's one write guard. It refuses, with one teaching line (P5),
-a change to a protected acceptance test or to any path outside the clone. The protected list is the packet's own
-(the list the sandbox's denyWrite is made from); no deny rule is set on it. The host's scoped file tools stay
-underneath as the backstop (R4): the builder meets this hook first and is taught."""
+a change to a protected acceptance test or to any path outside the clone. The protected list is the packet's own;
+no deny rule is set on it. The backstop is the measurer (R4): it lays the plan commit's protected paths over the build
+and reports a change to them as tampering. The builder meets this hook first and is taught."""
 import json
 import os
 import sys

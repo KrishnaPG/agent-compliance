@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded (2026-12-07, by the owner: O4)
 date: 2026-12-06
 deciders: owner (KrishnaPG); judged by bh decide
 ---
@@ -68,3 +68,7 @@ The judge's objections, each settled here and each an acceptance target:
 6. **O3** is kept for a measured breach of O2's boundary (PF-09).
 
 Falsifying call (an acceptance test): as the operator, run `bh check` through `bh-builder-run` in a builder-owned clone. O2 is wrong if `just test` does not run as the measurer runs it, or if `~/.ssh`, the operator's `.env` or the forge token can be read inside the unit.
+
+## Superseded, 2026-12-07
+
+The owner chose **O4**: the builder runs as the operator, with full permissions and no sandbox. O2's dedicated account, launcher, sudoers rule and model token were more machinery than the risk needs. Standards: YAGNI (Extreme Programming, Beck): no machinery without a present need; Twelve-Factor X (dev/prod parity): the builder's self-check and the measurer run the same command in the same sealed environment; independent verification (NIST SP 800-218 SSDF PW.7, PW.8): what is trusted is the measurer's and the entry check's run, not the builder. Measurement integrity stays structural: the program commits the build, the measurer lays the plan commit's protected paths over it and reports a change to them as tampering (R4), and main's entry check runs again. The builder's `bh check` runs sealed in `_jail`, as the measurer's run does. The accepted cost: the operator's credentials are within the builder's reach. Removed in 2.3.0: `launch.*`, `sandbox`, `bh-builder-run` support and the sandbox probe.

@@ -374,56 +374,6 @@
         }
       }
     },
-    "launch": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "The builder launch's host check (R10): one sandboxed probe and the builder account's groups, before any builder starts. A failure refuses the launch with a teaching message.",
-      "properties": {
-        "refuse_groups": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Groups the builder account must not be in (default [\"docker\"]: the group reaches the host outside the sandbox)."
-        },
-        "probe": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "The command run through the builder's sandbox that must succeed (default writes one file in the clone)."
-        },
-        "unix_socket_paths": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Host sockets the sandbox hides when sockets are not allowed."
-        },
-        "runner": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Decision 0002: the command that runs a builder as its own account in its own systemd unit, such as [\"sudo\", \"-n\", \"/usr/local/libexec/bh-builder-run\"]. The harness appends the clone, the plugin root, -- and the command. Empty (default): the Claude Code sandbox."
-        },
-        "clones_root": {
-          "type": "string",
-          "description": "Decision 0002: the folder the runner's clones live in (the launcher's BUILDS_ROOT), group-writable by the operator and the builder account."
-        },
-        "unix_socket_probe": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "A command that needs those sockets. sandbox.network.allowAllUnixSockets is set only when it passes with the sockets visible and fails with them hidden; default none, so the setting stays false. The choice is a fact."
-        }
-      }
-    },
-    "sandbox": {
-      "type": "object",
-      "description": "The Claude Code sandbox settings object, merged verbatim into the builder's generated settings."
-    },
     "limits": {
       "type": "object",
       "additionalProperties": false,

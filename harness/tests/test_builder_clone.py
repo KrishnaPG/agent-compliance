@@ -73,32 +73,13 @@ def test_the_program_commits_as_itself_with_packet_and_acceptance_trailers(tmp_p
     assert bhbuilder.commit_build(clone, PACKET, "d" * 64) == sha  # nothing changed: no second commit
 
 
-def test_settings_scope_the_file_tools_allow_bash_only_through_the_sandbox_and_protect_paths(tmp_path, monkeypatch):
-    monkeypatch.setenv("BH_ORCHESTRATOR_DIR", str(tmp_path / "orchestrator"))
-    root, clone = tmp_path / "r", tmp_path / "r" / bhpacket.CLONES_DIR / "c"
-    s = bhbuilder.builder_settings(PACKET, root, clone, PLUGIN, {"excludedCommands": ["docker"], "network": {"x": 1}})
-    assert s["permissions"]["allow"] == ["Edit(*)", "Write(*)"]
-    assert s["permissions"]["blockReadsOutsideWorkingDirectories"] is True
-    assert not any(a.startswith("Bash") for a in s["permissions"]["allow"]) and s["permissions"]["deny"] == []
-    sb = s["sandbox"]
-    assert sb["autoAllowBashIfSandboxed"] is True and sb["allowUnsandboxedCommands"] is False
-    assert sb["excludedCommands"] == ["docker"] and sb["network"] == {"allowAllUnixSockets": False, "x": 1}
-    assert "denyRead" not in sb["filesystem"]
-    deny = sb["filesystem"]["denyWrite"]
-    for p in (clone / "tests" / "acceptance", clone / ".brick-harness" / "packets", root / ".git",
-              root / ".brick-harness" / "custody", tmp_path / "orchestrator", PLUGIN):
-        assert str(p) in deny
-    assert str(root / ".brick-harness") not in deny and str(root) not in deny  # the clone lives under them
-    assert sb["filesystem"]["allowWrite"] == [str(clone)]
-
-
 def hook(name, data, root):
     p = subprocess.run([sys.executable, str(PLUGIN / "hooks" / name)], input=json.dumps({**data, "cwd": str(root)}),
                        capture_output=True, text=True, cwd=root)
     return json.loads(p.stdout)
 
 
-def test_sg01_refuses_an_acceptance_test_edit_and_notes_the_sandbox_error(tmp_path):
+def test_sg01_refuses_an_acceptance_test_edit(tmp_path):
     root = tmp_path / "r"
     root.mkdir()
     make_repo(root)
@@ -107,16 +88,16 @@ def test_sg01_refuses_an_acceptance_test_edit_and_notes_the_sandbox_error(tmp_pa
     assert hit["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "SG-01" in hit["hookSpecificOutput"]["permissionDecisionReason"]
     assert "hookSpecificOutput" not in hook("sg01.py", {**ev, "tool_input": {"file_path": str(root / "src/m.py")}}, root)
-    ro = {"agent_type": "builder", "tool_name": "Bash", "tool_response": {"stderr": "rm: Read-only file system"}}
-    assert "SG-01 note" in hook("sg01_note.py", ro, root)["hookSpecificOutput"]["additionalContext"]
-    assert "hookSpecificOutput" not in hook("sg01_note.py", {**ro, "tool_response": {"stderr": "ok"}}, root)
 
 
-def test_launch_uses_the_settings_file_and_no_add_dir_and_never_pre_approves_bash(tmp_path, monkeypatch):
+def test_the_builder_runs_as_the_operator_with_full_permissions_on_its_items_branch(tmp_path, monkeypatch):
+    """Decision 0002, O4: no sandbox and no settings file; the clone starts at the item's branch
+    (its plan commit) and names it, so the builder's bh check measures against the same base."""
     root = tmp_path / "r"
     root.mkdir()
     make_repo(root)
-    (root / ".brick-harness" / "config.json").write_text(json.dumps({"sandbox": {"excludedCommands": ["docker"]}, "launch": {"refuse_groups": []}}))
+    plan = run("git", "rev-parse", "HEAD", cwd=root).stdout.strip()
+    run("git", "update-ref", bhpacket.PLAN_REF.format(item="toy_item"), plan, cwd=root)
     bin_dir = tmp_path / "stubbin"
     bin_dir.mkdir()
     (bin_dir / "claude").write_text(STUB.read_text())
@@ -127,25 +108,11 @@ def test_launch_uses_the_settings_file_and_no_add_dir_and_never_pre_approves_bas
     code, out, err = bhpacket.step("launch_builder", root, "toy_item")
     assert code == 0, err
     argv = json.loads(log.read_text().splitlines()[-1])["argv"]
-    assert "--add-dir" not in argv and "Bash" not in argv[argv.index("--allowedTools") + 1].split(",")
+    assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--settings" not in argv and "--allowedTools" not in argv
     clone = next((root / bhpacket.CLONES_DIR).iterdir())
-    path = Path(argv[argv.index("--settings") + 1])
-    assert path == root / bhbuilder.LAUNCH_DIR / f"{clone.name}.settings.json"  # this launch's own file
-    settings = json.loads(path.read_text())
-    assert settings["sandbox"]["excludedCommands"] == ["docker"]
-    assert settings["sandbox"]["filesystem"]["allowWrite"] == [str(clone)]
-    assert not path.is_relative_to(clone)  # the builder cannot write its own settings
-    assert (clone / ".git" / "objects" / "info" / "alternates").is_file()  # the launch used the clone
-
-
-def test_two_launches_never_share_a_settings_file(tmp_path):
-    root = tmp_path / "r"
-    root.mkdir()
-    make_repo(root)
-    a, b = root / bhpacket.CLONES_DIR / "x-1", root / bhpacket.CLONES_DIR / "y-2"
-    pa = bhbuilder.write_settings(root, a, {"n": 1})
-    pb = bhbuilder.write_settings(root, b, {"n": 2})
-    assert pa != pb and json.loads(pa.read_text()) == {"n": 1} and json.loads(pb.read_text()) == {"n": 2}
+    assert run("git", "rev-parse", "HEAD", cwd=clone).stdout.strip() == plan
+    assert run("git", "rev-parse", bhpacket.PLAN_REF.format(item="toy_item"), cwd=clone).stdout.strip() == plan
 
 
 def test_the_write_guard_teaches_a_write_outside_the_clone_and_lets_one_inside_pass(tmp_path):

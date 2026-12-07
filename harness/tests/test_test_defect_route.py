@@ -116,7 +116,7 @@ def test_a_false_test_defect_claim_is_refused_taught_and_costs_its_round(toy, fa
     assert rounds == [1, 2]  # the refused claim spent round 1
 
 
-def test_an_item_red_on_main_is_finished_before_a_stale_item_is_rebuilt(toy, fake):  # noqa: F811
+def test_an_item_red_on_branch_is_finished_before_a_stale_item_is_rebuilt(toy, fake):  # noqa: F811
     """The deadlock of a run: csv2json's tests are red on main (its build ran out of rounds) and a
     hand commit makes json-writer stale. json-writer is measured with csv2json's red tests in its
     suite, so it can never be met first, and csv2json waited for it. Now csv2json goes first."""

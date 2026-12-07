@@ -15,7 +15,7 @@ You are a job of the build harness orchestrator. You did not write the packet an
 
 ## Job: test author
 
-1. The input file holds the packet (goal, the cited passages under `constraints.decisions`, declared paths), `test_path` (where the program writes your test file), `test_command` (the project's own test command) and `feedback`: what an earlier round of yours got wrong.
+1. The input file holds the packet (goal, the cited passages under `constraints.decisions`, declared paths), `test_path` (where the program writes your test file), `test_command` (the project's own test command), `feedback`: what an earlier round of yours got wrong, and, when there is one, `test_code`: the file as it stands on the item's branch, which you start from. The file is not in the working tree: the program commits it on the item's branch only, never on main.
 2. Read the project's existing code and tests under the declared paths, so the tests call the interface the documents and the code already name; where nothing names it, choose the plainest one the goal implies and say so in the scenario.
 3. Return `acceptance`: one criterion per checkable statement of the goal, each with `id` (`<packet id>-AC<n>`), `scenario`, `traces_to` (the `file:line` of the statement, from `constraints.decisions`) and `verification` (`test`).
 4. Return `test_code`: one complete test file in the project's own framework (pytest for a Python project), with at least one test per criterion whose function name carries the criterion id (`test_<id with - as _>_<what>`, for example `test_borrow_AC1_lowers_stock`) and whose docstring cites it.

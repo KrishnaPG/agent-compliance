@@ -1100,9 +1100,8 @@ class Orchestrator:
                 bhpacket.write_plan_packet(self.cfg, i)
         plan = {b["id"]: b for b in s["bricks"]}
         ready = set(s["ready"] + s["ready_system"])
-        # finish before start (Kanban WIP): a packet whose acceptance tests are on main, red by
-        # design, goes first, even when a dependency went stale since it started; every other item
-        # is measured with those red tests in its suite, so it waits for this one, never the reverse
+        # finish before start (Kanban WIP): a packet whose acceptance tests are red on its branch goes
+        # first, even when a dependency went stale since it started
         doing = [
             i
             for i in self.held()
@@ -1121,7 +1120,7 @@ class Orchestrator:
 
     def in_progress(self, item: str) -> bool:
         """The state records, for the packet's current bytes, its acceptance tests red by an
-        assertion on main (the red run) and no merge: its plan commit is on main, unbuilt."""
+        assertion on its branch (the red run) and no merge: its plan commit is unbuilt."""
         if self.dry:
             return False
         digest = hashlib.sha256(bhpacket.packet_path(self.top, item).read_bytes()).hexdigest()
@@ -1129,6 +1128,51 @@ class Orchestrator:
         return any(j.get("step") == "red_run" and j.get("exit_code") == 0 for j in mine) and not any(
             j.get("step") == "merge" for j in mine
         )
+
+    async def met_at_plan(self, item: str) -> str:
+        """An item whose acceptance tests pass at its plan commit (built before it was planned): its
+        branch merges into main as it is, so its tests guard main from now on, then HEAD is measured."""
+        root = self.top
+        ref = bhpacket.PLAN_REF.format(item=item)
+        if not self.dry and git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip():
+            _, conflicts = bhcore.merge_refs(self.cfg, root, [{"item": item, "ref": ref}])
+            if conflicts:
+                self.facts += [{"kind": "conflict", "item": item, "detail": ", ".join(c["paths"])} for c in conflicts]
+                return "unmet"
+            git(root, "update-ref", "-d", ref)
+        await self.measure_all([(item, "HEAD")])
+        self.commit("scoreboard")
+        return "met"
+
+    def plan_tip(self, item: str, trailer: str = "") -> str:
+        """The item's plan commit: the tip of its branch (``bhpacket.PLAN_REF``) when ``trailer`` is
+        empty or the tip carries that Packet trailer; else empty when a trailer was asked for; else HEAD."""
+        root = self.top
+        tip = git(root, "rev-parse", "-q", "--verify", bhpacket.PLAN_REF.format(item=item), check=False).stdout.strip()
+        if tip and (not trailer or trailer in git(root, "log", "-1", "--format=%B", tip).stdout):
+            return tip
+        return "" if trailer else git(root, "rev-parse", "HEAD").stdout.strip()
+
+    def plan_file(self, item: str, path: str) -> str | None:
+        """``path`` at the item's plan commit, or None when the item has no branch or no such file."""
+        ref = bhpacket.PLAN_REF.format(item=item)
+        p = git(self.top, "show", f"{ref}:{path}", check=False)
+        return p.stdout if p.returncode == 0 else None
+
+    def plan_commit(self, item: str, files: dict[str, str], message: str) -> str:
+        """Commit ``files`` on the item's plan ref (``bhpacket.PLAN_REF``): on its tip when it has one,
+        else on HEAD (with an awaiting parent build merged in, ``on_awaiting``). Main, the index and the
+        working tree stay as they are."""
+        if self.dry:
+            return ""
+        root = self.top
+        ref = bhpacket.PLAN_REF.format(item=item)
+        tip = git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip()
+        if not tip or git(root, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode == 0:
+            # a new plan, or one already merged: on HEAD, with the build a defect fixes when it awaits entry
+            # (its parent's tests are on that build, not on main)
+            tip = self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)
+        return bhcore.commit_on_ref(root, ref, tip, files, message)
 
     def packet_met(self, item: str) -> bool:
         """A packet outside the plan (the scoreboard holds plan items only) is met when the order
@@ -1149,8 +1193,10 @@ class Orchestrator:
     async def packet_flow(self, item: str, facts: list[dict[str, Any]]) -> str:
         """One item: the program writes its packet from the plan; the test author (or, for a defect
         found by an agent other than the builder, that agent) writes the acceptance criteria and their
-        tests in the project's own framework; the program commits them with the packet (the plan
-        commit) and records them red on main; then the builder, the measurer and, when met, the merge.
+        tests in the project's own framework; the program commits them on the item's branch
+        (``bhpacket.PLAN_REF``, the plan commit, never main) and records them red there; then the
+        builder on that branch, the measurer and, when met, the merge that brings tests and code to
+        main together.
         A test that errors, or a criterion with no red test, goes back to the author; rounds are capped
         by ``max_rounds``."""
         root = self.top
@@ -1166,6 +1212,7 @@ class Orchestrator:
         job = "regression_row" if defect and packet.get("found_by") == "reviewer" else "test_author"
         test_path = bhpacket.acceptance_file(packet)
         feedback: list[dict[str, str]] = []
+        last_code = self.plan_file(item, test_path)  # the author's earlier file, on the item's branch
         rounds = range(1, int(self.cfg.data.get("max_rounds", 3)) + 1)
         now = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
         authored = any(  # a restart: the state records this step done for this very packet
@@ -1178,11 +1225,9 @@ class Orchestrator:
         if reddened:  # the red run is recorded done for this packet as well
             red = True
         elif authored:
-            feedback, met_at_head = self.red_on_main(packet, facts)
+            feedback, met_at_head = self.red_on_branch(packet, facts)
             if met_at_head:
-                await self.measure_all([(item, "HEAD")])
-                self.commit("scoreboard")
-                return "met"
+                return await self.met_at_plan(item)
             red = not feedback
         else:
             red = False
@@ -1195,6 +1240,7 @@ class Orchestrator:
                 "test_path": test_path,
                 "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"),
                 "feedback": feedback,
+                **({"test_code": last_code} if last_code is not None else {}),
             }
             j = await self.job(
                 job,
@@ -1213,30 +1259,29 @@ class Orchestrator:
                 feedback = [{"id": item, "error": bhpacket.teaching(e)} for e in errs[:5]]
                 continue
             write_atomic(bhpacket.packet_path(root, item), json.dumps(packet, indent=2) + "\n")
-            write_atomic(root / test_path, j["output"]["test_code"])
+            last_code = j["output"]["test_code"]
             packet, raw, cap_facts, _ = bhpacket.assemble(root, item)  # the plan commit holds the bytes the builder gets
             facts += [{**f, "item": item} for f in cap_facts]
             digest = bhpacket.custody_store(root, raw)
             self.stamp(j, packet_sha256=digest)  # the step is done for this packet
+            self.commit(f"packet {item}")  # the packet on main; its tests only on the item's branch
             # the plan commit names its packet as a build commit does, so the red run measures against it
-            self.commit(f"acceptance {item}\n\nPacket: {bhpacket.trailer(packet, digest)}")
-            feedback, met_at_head = self.red_on_main(packet, facts)
-            if met_at_head:  # the acceptance tests pass on main: built before, nothing to build
-                await self.measure_all([(item, "HEAD")])
-                self.commit("scoreboard")
-                return "met"
+            self.plan_commit(item, {test_path: last_code}, f"brick-harness: acceptance {item}\n\nPacket: {bhpacket.trailer(packet, digest)}")
+            feedback, met_at_head = self.red_on_branch(packet, facts)
+            if met_at_head:  # the acceptance tests pass at the plan commit: built before, nothing to build
+                return await self.met_at_plan(item)
             if not feedback:
                 red = True
                 break
         if not red:
             facts.append(
-                {"kind": "stuck", "item": item, "detail": f"{item} acceptance tests are not red by assertion on main after {rnd} rounds"}
+                {"kind": "stuck", "item": item, "detail": f"{item} acceptance tests are not red by assertion on its branch after {rnd} rounds"}
             )
             return "stuck"
         # L4 then L5, in rounds (QBC-51): a measurer miss, or a critical or major review finding of a
         # met build, goes back to the same builder in its clone with those messages only.
         feedback: list[str] = []
-        met_sha, base = None, git(root, "rev-parse", "HEAD").stdout.strip()  # the plan commit
+        met_sha, base = None, self.plan_tip(item)  # the plan commit
         base = self.on_awaiting(base, item)  # a defect fix is built on the build that awaits it
         digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
         first = 1 + max(  # rounds count per packet across runs: the state, never a counter of this run
@@ -1270,7 +1315,7 @@ class Orchestrator:
                 if fixed is None:  # the corrected tests are not red by assertion at the new base
                     return "stuck"
                 if fixed:  # its author corrected it: a fresh clone of the new base, the round given back
-                    base, limit = git(root, "rev-parse", "HEAD").stdout.strip(), limit + 1
+                    base, limit = self.plan_tip(item), limit + 1
                 feedback = taught + feedback
             if not feedback:
                 break
@@ -1282,19 +1327,17 @@ class Orchestrator:
             )
         return "unmet"
 
-    def red_on_main(
+    def red_on_branch(
         self, packet: dict[str, Any], facts: list[dict[str, Any]]
     ) -> tuple[list[dict[str, str]], bool]:
-        """The red run on main by the one measurer (``bhcore.measure_ref`` at HEAD against the kept
-        packet): every criterion needs a test that fails by an assertion, and no test of the
+        """The red run on the item's branch by the one measurer (``bhcore.measure_ref`` at its plan
+        commit against the kept packet): every criterion needs a test that fails by an assertion, and no test of the
         acceptance file may error. Returns the author's feedback (empty when all is red) and
         whether the measurer says met at HEAD already (an item built before it was planned)."""
         root, item = self.top, packet["id"]
         digest = bhpacket.custody_store(root, bhpacket.packet_path(root, item).read_bytes())
         t0 = datetime.now(UTC)
-        plan = git(  # the plan commit, found by its Packet trailer (on a restart HEAD has moved on)
-            root, "log", "-1", "--format=%H", "--fixed-strings", f"--grep=Packet: {bhpacket.trailer(packet, digest)}", check=False
-        ).stdout.strip()
+        plan = self.plan_tip(item, bhpacket.trailer(packet, digest))
         at = plan or git(root, "rev-parse", "HEAD").stdout.strip()
         res = bhcore.measure_ref(self.cfg, self.on_awaiting(at, item), orch=root)
         self.outs[item] = res["items"][0]["out"]
@@ -1322,7 +1365,7 @@ class Orchestrator:
                     {
                         "id": a["id"],
                         "error": f"no test named after {a['id']} (test_{a['id'].replace('-', '_')}...) "
-                        "fails by an assertion on main; write one that does",
+                        "fails by an assertion at the plan commit; write one that does",
                     }
                 )
         self.program_step("red_run", item, t0, digest, 1 if feedback else 0)  # 0: every criterion is red
@@ -1413,20 +1456,21 @@ class Orchestrator:
                 }
                 for t, ev in tests
             ]
-            core = {"task": "test_author", "item": oid, "packet": op, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "feedback": fb}
+            now = self.plan_file(item, path)  # the file as this item's suite runs it
+            core = {"task": "test_author", "item": oid, "packet": op, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "feedback": fb, **({"test_code": now} if now is not None else {})}
             j = await self.job("test_author", f"{oid}:test-defect:{item}", core, {}, f"Correct the acceptance tests of packet {oid} that the feedback names.", cwd=root)
             if not j["ok"]:  # nothing changed: the claims stay unconfirmed and the builder is told so
                 for t, _ in tests:
                     record(t, False, f"{t} passes alone, but its author ({oid}) returned no correction", "make the failing tests pass in your owned paths", "the item goes on with the tests as they are")
                 continue
-            write_atomic(root / path, j["output"]["test_code"])  # the criteria stay the packet's: only the test file changes
-            self.commit(f"acceptance {item}: the tests of {oid} corrected\n\nPacket: {bhpacket.trailer(packet, digest)}")
+            # the criteria stay the packet's: only the test file changes, on this item's branch
+            self.plan_commit(item, {path: j["output"]["test_code"]}, f"brick-harness: acceptance {item}: the tests of {oid} corrected\n\nPacket: {bhpacket.trailer(packet, digest)}")
             fixed = True
             for t, _ in tests:  # confirmed once the correction is committed
                 record(t, True, f"{t} passes alone and fails in the suite at your build: it depends on state another test leaves", f"its author ({oid}) corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
         if not fixed:
             return taught, False
-        again, _ = self.red_on_main(packet, facts)  # L3 again at the new base
+        again, _ = self.red_on_branch(packet, facts)  # L3 again at the new plan commit
         try:
             now = bhcore._cases(bhcore.read_junit(root / self.outs[item] / "junit.xml"))
         except (HarnessError, KeyError):
@@ -1506,6 +1550,8 @@ class Orchestrator:
             self.program_step("merge", entered, t0, bhpacket.custody_digest(root, entered) or "")
             git(root, "update-ref", "-d", bhpacket.AWAIT_REF.format(item=entered))
             await self.measure_all([(entered, "HEAD")])
+        if not self.dry:  # the item's branch is merged: its tests are on main with its code
+            git(root, "update-ref", "-d", bhpacket.PLAN_REF.format(item=item), check=False)
         (at_head,) = await self.measure_all([(item, "HEAD")])
         self.commit("scoreboard")
         if at_head.get("status") == "unmet":  # red on merged HEAD: a defect under it
@@ -1593,7 +1639,7 @@ class Orchestrator:
         (``enter_main``, QBC-118): findings never change met (P4), only admission to main. Returns
         the builder's feedback lines."""
         root, item = self.top, packet["id"]
-        base = git(root, "merge-base", "HEAD", sha).stdout.strip()
+        base = bhcore.plan_base(root, item, sha)  # the build's own diff, never its plan's tests
         label = f"{item}:review:{sha[:12]}"
         prior = sum(
             1

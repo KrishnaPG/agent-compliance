@@ -83,3 +83,13 @@ def test_own_tests_are_those_of_the_packets_acceptance_files(tmp_path):
     node = TestCase("greet works", classname="test")  # node's junit reporter: an absolute file, no module path
     node._elem.set("file", "/work/clone/test/acceptance/greet.test.js")
     assert bhcore.own_tests_ran("greet", {"verifier": {"acceptance_paths": ["test/acceptance/greet.test.js"]}}, [node]) is None
+
+
+def test_a_case_named_from_its_own_folder_is_the_acceptance_files(tmp_path):
+    """A Bazel suite runs pytest with the test's folder as its root, so the case's classname is the
+    bare module (fr8x gh-179, 2026-12-06: its four acceptance tests ran and were reported as none)."""
+    packet = {"verifier": {"acceptance_paths": ["tests/acceptance/test_gh_179.py"]}}
+    bare = TestCase("test_gh_179_AC2_ok", classname="test_gh_179")
+    assert bhcore.own_tests_ran("gh-179", packet, [bare]) is None
+    elsewhere = TestCase("test_gh_179_AC2_ok", classname="tests.other.test_gh_179")
+    assert "no acceptance tests ran" in bhcore.own_tests_ran("gh-179", packet, [elsewhere])

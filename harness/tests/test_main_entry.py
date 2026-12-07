@@ -56,7 +56,7 @@ def test_qbc_118_an_open_s2_after_its_rounds_is_met_but_not_merged_and_its_slice
     assert [g["state"] for g in gaps if g.get("rule") == "ID-15" and g["evidence"][0]["file"] == "src/json_writer.py"] == ["open"]  # open, on the slice's code
     at_head = {b["id"]: b["status"] for b in o.state()["bricks"]}
     assert at_head["json-writer"] != "met"  # not met at HEAD: reconcile reopens its tracker entry
-    assert "bh land refs/bh/json-writer --override REASON" in fact["message"]
+    assert "bh land refs/bh-build/json-writer --override REASON" in fact["message"]
     # the merges that start no agent read the same recorded review (0 tokens): main stays as it was
     code, out, err = bhpacket.step("merge", toy, "json-writer")
     assert code == 1 and err.startswith("[main-entry] ") and json.loads(out)["merged"] == []

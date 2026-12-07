@@ -10,7 +10,6 @@ import json
 import shutil
 from pathlib import Path
 
-import bhbuilder
 import bhinfer
 import bhorch
 import pytest
@@ -33,7 +32,6 @@ def bh_run(monkeypatch, capsys):
     """`bh run` from the project root through the bh CLI's own entry, with no --config: the
     default path does not exist. The builder's host check (R10) is tested in
     test_launch_probe, not by this host's groups."""
-    monkeypatch.setitem(bhbuilder.LAUNCH_DEFAULTS, "refuse_groups", [])
 
     def go(repo, *a):
         monkeypatch.chdir(repo)

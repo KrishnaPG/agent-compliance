@@ -9,7 +9,7 @@ The harness reports gaps in the project's own documents and builds its build ord
 
 ## One item
 
-Planner (item, packet, tier) -> test author (tests, red on main) -> builder (sealed clone, packet read-only, self-check `bh check`) -> `bh-measure` alone decides met -> main's entry check admits. `bh step <name> --item ID` runs one program step.
+Planner (item, packet, tier) -> test author (tests, red on the item's branch `refs/bh-plan/<item>`, never on main) -> builder (its own clone of that branch, as the operator, self-check `bh check`) -> `bh-measure` alone decides met -> main's entry check admits. `bh step <name> --item ID` runs one program step.
 
 ## Run it
 

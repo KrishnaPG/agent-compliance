@@ -35,7 +35,7 @@ def repo_with_an_earlier_packet(root: Path) -> None:
     packets.mkdir(parents=True)
     (packets / "toy_item.json").write_text(json.dumps(PACKET))
     (packets / "a_built_item.json").write_text(json.dumps({**PACKET, "id": "a_built_item"}))
-    (root / ".brick-harness" / "config.json").write_text(json.dumps({"launch": {"refuse_groups": []}}))
+    (root / ".brick-harness" / "config.json").write_text(json.dumps({}))
     git("add", "-A", "-f", cwd=root)
     git("-c", "user.email=a@b", "-c", "user.name=n", "commit", "-qm", "plan", cwd=root)
 

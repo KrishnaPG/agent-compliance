@@ -42,7 +42,9 @@ each feature that became sellable, `merge_gaps` with source `cycle` (every item 
 its reason: `build-failed`, `no-change`, `unmet`, `not-attempted`, `budget`, `oscillating`),
 harvest, measure.
 
-**Host check before a builder starts (R10).** `bhbuilder.probe_host` runs one command through a bubblewrap sandbox built from the builder's own settings and reads the account's groups with `id -nG`. A failed probe, or a group in `launch.refuse_groups` (default `docker`), refuses the launch with a teaching line. `sandbox.network.allowAllUnixSockets` is `true` only when `launch.unix_socket_probe` passes with `launch.unix_socket_paths` visible and fails with them hidden; the choice is the fact `sandbox_unix_sockets`.
+**Where a builder runs (decision 0002, O4).** The builder runs as the operator, with full permissions and no sandbox, in a `git clone --shared` at the item's plan commit. Its `bh check` is the measurer's sealed run. Integrity comes from structure: the program commits the build, the measurer lays the plan commit's protected paths over it and reports a change to them as tampering, and main's entry check runs again.
+
+**Acceptance tests live on the item's branch (decision 0003).** The program commits the test author's file on `refs/bh-plan/<item>` (`bhpacket.PLAN_REF`), never on main; the red run, the builder's clone and every diff of the build start at that plan commit. The merge brings the tests and the code that makes them pass to main together, so main stays green.
 
 **The run result** (`<measure_out>/run-result.json`, and a short text print) leads with the
 product view: `product` (sellable at HEAD with slices, what became sellable this run, the

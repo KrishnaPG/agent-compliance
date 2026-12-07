@@ -45,7 +45,7 @@
     "candidate_branch": "candidate",
     "main_branch": "main",
     "plan_trailer": "Packet",
-    "build_ref": "refs/bh/{item}"
+    "build_ref": "refs/bh-build/{item}"
   },
   "program_identity": "bh",
   "hooks": {

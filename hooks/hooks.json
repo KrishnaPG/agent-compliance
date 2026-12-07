@@ -42,11 +42,6 @@
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh\" \"${CLAUDE_PLUGIN_ROOT}/hooks/bash_note.py\"",
             "onFailure": "block"
-          },
-          {
-            "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.sh\" \"${CLAUDE_PLUGIN_ROOT}/hooks/sg01_note.py\"",
-            "onFailure": "block"
           }
         ]
       }
