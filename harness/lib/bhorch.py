@@ -1380,6 +1380,7 @@ class Orchestrator:
             if not feedback:
                 admitted = True
                 break
+            facts += [{"kind": "gate_refused", "item": item, "detail": f"round {rnd}: {f.get('id')}: {str(f.get('error', ''))[:400]}"} for f in feedback[:5]]  # why, in the run's report
             last_code, code = code, None
         if admitted:  # the criteria reach main once judged with their tests; the tests stay on the item's branch
             self.commit(f"packet {item}")

@@ -97,7 +97,7 @@ def test_the_gate_supersedes_its_own_unadmitted_plan_and_refuses_anything_else(t
     """A plan commit an older release wrote without a review is superseded (its whole change reviewed
     from the last admitted point); a commit the program did not write is refused (Single-Writer)."""
     head, ref, f = git(toy, "rev-parse", "HEAD"), "refs/heads/bh/x", "tests/acceptance/test_x.py"
-    old = bhcore.commit_on_ref(toy, ref, head, {f: "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x")
+    old = bhcore.commit_on_ref(toy, ref, head, {f: "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x\n\nPacket: x@d")  # as an older release wrote it
     assert bhcore.gate_base(toy, "x", old) == ("", [])  # nothing admitted: the candidate starts from main
     ok = bhcore.commit_on_ref(toy, ref, old, {f: "def test_x():\n    assert 1 == 0\n"}, f"brick-harness: acceptance x\n\n{bhcore.REVIEWED}d")
     assert bhcore.gate_base(toy, "x", ok) == (ok, [])

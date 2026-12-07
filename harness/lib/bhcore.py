@@ -3021,7 +3021,7 @@ def gate_base(top: Path, item: str, tip: str) -> tuple[str, list[str]]:
     for sha, body in (c.split("\x1f", 1) for c in _git(top, "log", "--first-parent", "--format=%H\x1f%B\x1e", f"{main}..{tip}").split("\x1e") if c.strip()):
         if REVIEWED in body or AWAITING in body:
             return sha.strip(), foreign
-        if not plan.match(body.lstrip()):
+        if not plan.match(body.strip().split("\n", 1)[0]):  # the subject line, as plan_commit's grep reads it
             foreign.append(sha.strip())
     return "", foreign
 
