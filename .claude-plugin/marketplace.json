@@ -8,11 +8,11 @@
     {
       "name": "agent-compliance",
       "source": "./",
-      "version": "3.1.0",
+      "version": "3.1.1",
       "description": "A build harness with a deterministic measurer, and skills for design decisions judged by a fresh agent, package facts and defect records."
     }
   ],
   "metadata": {
-    "version": "3.1.0"
+    "version": "3.1.1"
   }
 }
