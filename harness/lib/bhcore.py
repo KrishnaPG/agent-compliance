@@ -3009,16 +3009,21 @@ REVIEWED = "Reviewed-by: bh-review "  # the trailer the one gate writes into a p
 AWAITING = "Awaiting-build: "  # the trailer of the program's merge of a build awaiting entry into a defect's base
 
 
-def foreign_commits(top: Path, tip: str) -> list[str]:
-    """The commits on an item's branch, from ``tip`` down its first parents to the default branch, that
-    the gate did not write: each must be an admitted plan commit or the program's merge of an awaiting
-    build (decision 0005, Single-Writer). Empty when the branch is the harness's alone."""
+def gate_base(top: Path, item: str, tip: str) -> tuple[str, list[str]]:
+    """Where the gate builds an item's next plan commit on its branch (decision 0005, Single-Writer): the
+    newest admitted point below ``tip`` (a plan commit with its review's verdict, or the program's merge
+    of an awaiting build), else empty. Above it, the program's own unadmitted plan commits (an older
+    release's, or a crash's) are superseded: the candidate replaces them and its review reads their whole
+    change from that base. Returns (base, foreign): every other commit above it, which the gate refuses."""
     main = default_branch(top) or "HEAD"
-    out = []
+    plan = re.compile("^brick-harness: acceptance " + re.escape(item) + "($|:)")
+    foreign = []
     for sha, body in (c.split("\x1f", 1) for c in _git(top, "log", "--first-parent", "--format=%H\x1f%B\x1e", f"{main}..{tip}").split("\x1e") if c.strip()):
-        if REVIEWED not in body and AWAITING not in body:
-            out.append(sha.strip())
-    return out
+        if REVIEWED in body or AWAITING in body:
+            return sha.strip(), foreign
+        if not plan.match(body.lstrip()):
+            foreign.append(sha.strip())
+    return "", foreign
 
 
 def admitted(top: Path, plan: str) -> bool:

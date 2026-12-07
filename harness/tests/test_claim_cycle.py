@@ -91,3 +91,15 @@ def test_a_reused_workspace_keeps_its_dependencies_only_while_they_match_their_s
         (co / ".venv/lib/dep.py").write_text("X = 2\n")  # the measured code changes a dependency
     with claim() as (_, co):
         assert not (co / ".venv").exists()  # changed since its seal: a cold install, never a wrong verdict
+
+
+def test_the_gate_supersedes_its_own_unadmitted_plan_and_refuses_anything_else(toy):  # noqa: F811
+    """A plan commit an older release wrote without a review is superseded (its whole change reviewed
+    from the last admitted point); a commit the program did not write is refused (Single-Writer)."""
+    head, ref, f = git(toy, "rev-parse", "HEAD"), "refs/heads/bh/x", "tests/acceptance/test_x.py"
+    old = bhcore.commit_on_ref(toy, ref, head, {f: "def test_x():\n    assert 0\n"}, "brick-harness: acceptance x")
+    assert bhcore.gate_base(toy, "x", old) == ("", [])  # nothing admitted: the candidate starts from main
+    ok = bhcore.commit_on_ref(toy, ref, old, {f: "def test_x():\n    assert 1 == 0\n"}, f"brick-harness: acceptance x\n\n{bhcore.REVIEWED}d")
+    assert bhcore.gate_base(toy, "x", ok) == (ok, [])
+    hand = bhcore.commit_on_ref(toy, ref, ok, {"src/a.py": "A = 1\n"}, "wip by hand")
+    assert bhcore.gate_base(toy, "x", hand) == (ok, [hand])

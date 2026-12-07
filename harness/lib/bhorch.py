@@ -1241,13 +1241,13 @@ class Orchestrator:
         if foreign:
             return [{"id": p, "error": f"{p} is not a test this gate may change (decision 0005): only the item's acceptance files and existing tests"} for p in foreign], False
         ref = bhpacket.PLAN_REF.format(item=item)
-        tip = git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip()
-        if not tip or git(root, "merge-base", "--is-ancestor", tip, "HEAD", check=False).returncode == 0:
-            tip = self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)  # a defect's tests sit on the build they fix
-        else:
-            foreign_commits = bhcore.foreign_commits(root, tip)
+        old = git(root, "rev-parse", "-q", "--verify", ref, check=False).stdout.strip()
+        tip = ""
+        if old and git(root, "merge-base", "--is-ancestor", old, "HEAD", check=False).returncode:  # unmerged
+            tip, foreign_commits = bhcore.gate_base(root, item, old)
             if foreign_commits:  # the branch's one writer is this gate (Single-Writer): nothing else is built on
                 return [{"id": ref, "error": f"{ref} holds commits the gate did not write ({', '.join(c[:12] for c in foreign_commits[:3])}) -> move them to a branch of their own; the item's branch is the harness's . decision 0005"}], False
+        tip = tip or self.on_awaiting(git(root, "rev-parse", "HEAD").stdout.strip(), item)  # a defect's tests sit on the build they fix
         trailer = f"Packet: {bhpacket.trailer(packet, digest)}"
         cand = bhcore.commit_on_ref(root, None, tip, files, f"{subject}\n\n{trailer}")
         feedback, met = self.red_on_branch(packet, facts, at=cand)
@@ -1261,7 +1261,8 @@ class Orchestrator:
         tree = git(root, "rev-parse", f"{cand}^{{tree}}").stdout.strip()
         final = git(root, "commit-tree", tree, "-p", tip, "-m", f"{subject}\n\n{trailer}\n{bhcore.REVIEWED}{rdig}").stdout.strip()
         git(root, "update-ref", ref, final)
-        self.share(ref)
+        superseded = old and git(root, "merge-base", "--is-ancestor", old, final, check=False).returncode
+        self.share(ref, lease=old if superseded else "")
         return [], met
 
     def carry_build(self, item: str) -> str:
@@ -1290,13 +1291,14 @@ class Orchestrator:
         digest = bhpacket.custody_digest(root, item) or ""
         return bhcore.commit_on_ref(root, None, plan, own, f"feat({item}): the last build carried onto its plan\n\nPacket: {bhpacket.trailer(packet, digest)}\n")
 
-    def share(self, ref: str, delete: bool = False) -> None:
+    def share(self, ref: str, delete: bool = False, lease: str = "") -> None:
         """Push the item's branch to ``origin``, or delete it there once merged (GitHub flow); a project
         with no ``origin`` keeps it local. A failed push is an error of the run, never silent."""
         root = self.top
         if self.dry or git(root, "remote", "get-url", "origin", check=False).returncode:
             return
-        p = git(root, "push", "-q", "origin", f":{ref}" if delete else f"{ref}:{ref}", check=False)
+        # the gate may supersede its own unadmitted commits: a forced push only over the tip it read (Git's --force-with-lease)
+        p = git(root, "push", "-q", *([f"--force-with-lease={ref}:{lease}"] if lease and not delete else []), "origin", f":{ref}" if delete else f"{ref}:{ref}", check=False)
         if p.returncode and not delete:
             self.errors.append(f"[branch-push] {ref} is not on origin: {p.stderr.strip()[:200]} -> push it by hand (git push origin {ref}); meanwhile the acceptance tests are on this machine only")
 
