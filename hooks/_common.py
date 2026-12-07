@@ -53,6 +53,11 @@ def is_builder(data: dict) -> bool:
 
 
 def project_dir(data: dict) -> Path:
+    """The project root: CLAUDE_PROJECT_DIR, which Claude Code gives every hook, never the event's cwd,
+    which follows the agent's own cd into a subfolder; the cwd only when the variable is absent."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    if env and Path(env).is_dir():
+        return Path(env)
     cwd = Path(str(data.get("cwd") or ""))
     return cwd if cwd.is_dir() else Path.cwd()
 
