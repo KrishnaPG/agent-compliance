@@ -148,4 +148,4 @@ def test_every_job_of_the_reviewer_agent_is_read_only(toy):  # noqa: F811
             tools = args[args.index("--allowedTools") + 1].split(",")
             assert "Bash" not in tools and "Bash(git diff:*)" in tools, (job, tools)
             checked += 1
-    assert checked >= 2  # review and regression_row at least
+    assert checked >= 1  # the review job at least

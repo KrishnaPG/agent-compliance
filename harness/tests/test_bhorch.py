@@ -347,7 +347,7 @@ def test_a_full_run_goes_from_plan_to_packet_to_build_to_merge(toy, fake):
     builds = [r for r in roles if r[0] == "builder"]
     assert builds == [("builder", "json-writer")]  # the others' tests passed at HEAD already
     jw = [r[0] for r in roles if r[1] == "json-writer"]
-    assert jw == ["test_author", "red_run", "review", "builder", "measurer", "review", "merge"]  # new behaviour is design-affecting (R6, section 6.1): the duplication check
+    assert jw == ["criteria", "review", "test_author", "red_run", "review", "builder", "measurer", "review", "merge"]  # stage 2, stage 3, then the build (decision 0006)  # new behaviour is design-affecting (R6, section 6.1): the duplication check
     log = git(toy, "log", "--format=%s", "main")
     assert "brick-harness: merge json-writer" in log and "brick-harness: acceptance json-writer" in log
     assert (toy / "tests" / "acceptance" / "test_json_writer.py").is_file()
@@ -369,7 +369,7 @@ def test_a_run_over_its_token_budget_stops_before_a_round(toy, fake):
     # the first item's test author spent the budget; no further item starts (Kanban: ready work
     # waited, so gaps and plan never ran)
     # (the gate the author's tests entered finishes: its review publishes the tests or nothing)
-    assert [j["job"] for j in res["jobs"] if j.get("job")] == ["test_author", "review"] and len(res["phases"]["rounds"]) == 1
+    assert [j["job"] for j in res["jobs"] if j.get("job")] == ["criteria", "review", "test_author", "review"] and len(res["phases"]["rounds"]) == 1
 
 
 def test_dry_run_lists_jobs_and_changes_nothing(toy, fake):
@@ -388,9 +388,9 @@ def test_dry_run_lists_jobs_and_changes_nothing(toy, fake):
         cwd=toy,
     )
     assert fake.calls() == [] and git(toy, "rev-parse", "HEAD") == head
-    # ready work waits (Kanban pull): the first queued item's test author is listed, never gaps or plan
+    # ready work waits (Kanban pull): the first queued item's criteria author (stage 2) is listed, never gaps or plan
     assert p.stdout.startswith("PRODUCT") and "gaps review" not in p.stdout, p.stderr
-    assert '"role": "test_author"' in p.stdout.splitlines()[-1].replace('":"', '": "'), p.stdout
+    assert '"role": "criteria"' in p.stdout.splitlines()[-1].replace('":"', '": "'), p.stdout
     assert not (toy / ".brick-harness" / "run-result.json").exists()
 
 
@@ -455,8 +455,8 @@ def test_job_schemas_are_self_contained_and_check_outputs():
         "plan": PLAN_OUT,
         "harvest_find": {"candidates": []},
         "review": {"findings": [{"summary": "x -> y", "rule": "ID-15", "severity": "S2", "where": "a.py:1"}]},
-        "test_author": {"acceptance": [ROW], "test_code": "def test_a_AC1(): assert False"},
-        "regression_row": {"acceptance": [ROW], "test_code": "def test_a_AC1(): assert False"},
+        "test_author": {"test_code": "def test_a_AC1(): assert False"},
+        "criteria": {"acceptance": [ROW]},
         "judge": {"options": [{"id": "O1", "targets": [], "rules": [{"id": "RL-08", "verdict": "pass"}]}], "recommended": "O1", "objections": [], "falsifying_calls": []},
     }
     assert set(ok) == set(bhorch.JOBS)

@@ -93,7 +93,7 @@ def test_a_major_finding_gets_one_more_round_with_its_teaching_and_no_further(to
     assert "[ID-15] json_writer re-checks the token" in builders[1]["stdin"]  # json-writer's second round
     item_jobs = [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
     assert item_jobs.count("builder") == 2  # one requested-changes round, never a third
-    assert item_jobs.count("review") == 3  # the tests' gate, then both builds (the one that merges too)
+    assert item_jobs.count("review") == 4  # the criteria's gate, the tests' gate, then both builds (the one that merges too)
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     # the finding still open after the round stays on its slice and keeps the build out of main (QBC-91, QBC-118)
     items = json.loads((toy / ".brick-harness" / "bricks.json").read_text())["bricks"]

@@ -65,7 +65,7 @@
         "measurer",
         "person"
       ],
-      "description": "defect packets only: who found the defect; its regression row is written by that agent unless it is the builder, then by the test_author job"
+      "description": "defect packets only: who found the defect; its evidence, in the packet, is the criteria author's input (decision 0006), then by the test_author job"
     },
     "tier": {
       "enum": [

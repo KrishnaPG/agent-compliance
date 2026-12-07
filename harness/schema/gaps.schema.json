@@ -104,6 +104,7 @@
             "unmet-after-rounds",
             "not-derivable",
             "missing-context",
+            "untestable-requirement",
             "other"
           ]
         },

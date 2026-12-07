@@ -5,8 +5,8 @@ Mechanical steps (the builder's clone, git branches, state, measuring, merging, 
 merging, tracker reconcile and admit, ordering) run here, through the ``bhcore`` and
 ``bhtracker`` Python API or the ``bh-measure`` CLI (one process per item, so measuring runs in
 parallel). An agent job is started for exactly these kinds of work: ``gaps`` (read documents for
-meaning), ``plan`` (derive items, targets, contracts), ``test_author`` and ``regression_row``
-(acceptance rows), ``harvest_find`` (duplicate helpers) and ``review`` (a feature that became
+meaning), ``plan`` (derive items, targets, contracts), ``criteria`` and ``test_author`` (an item's
+acceptance criteria, then their tests, each through its gate), ``harvest_find`` (duplicate helpers) and ``review`` (a feature that became
 sellable). The one builder launch is ``bhpacket.launch_builder`` (a clone and its own settings,
 ``bhbuilder``), never an agent job here. Nothing else ever reaches a model.
 
@@ -81,19 +81,16 @@ JOBS: dict[str, tuple[str, str]] = {  # job -> (agent, config phase for model/ef
     "plan": ("harness-planner", "plan"),
     "harvest_find": ("harness-harvester", "harvest"),
     "review": ("harness-reviewer", "review"),
+    "criteria": ("harness-test-author", "test_author"),  # stage 2 (decision 0006): the criteria, validated before any test
     "test_author": ("harness-test-author", "test_author"),
     "judge": ("harness-judge", "judge"),
-    "regression_row": (
-        "harness-reviewer",
-        "test_author",
-    ),  # a defect the reviewer found: the reviewer writes its row
 }
 ROLE = {  # job -> jobs[*].role
     "plan": "planner",
     "review": "reviewer",
+    "criteria": "criteria",
     "test_author": "test_author",
     "judge": "judge",
-    "regression_row": "reviewer",
 }
 READ_ONLY_BASH = ["Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(bh rule:*)"]  # bh rule: a rule in full (QBC-105 iii)
 REMEASURE = ("unmeasured", "stale", "conflict", "met-uncommitted")  # no current measurement
@@ -265,9 +262,11 @@ def parse_cli_result(stdout: str) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
-def job_key(job: str, core: dict[str, Any]) -> str:
-    """Result key of a job: digest of the job, its agent file, its schema and its input core."""
-    return sha([job, agent_def(JOBS[job][0])["digest"], job_schema(job), core])
+def job_key(job: str, core: dict[str, Any], how: list[Any] | None = None) -> str:
+    """Result key of a job: digest of everything that shapes its answer (hermetic, as Bazel keys an action
+    by its tool and flags too): the job, its agent file, its schema, its input core and ``how`` it is asked
+    (the instruction, the project's model and effort for its phase)."""
+    return sha([job, agent_def(JOBS[job][0])["digest"], job_schema(job), core, *(how or [])])
 
 
 def tokens_of(usage: dict[str, Any] | None) -> dict[str, int]:
@@ -491,7 +490,8 @@ class Orchestrator:
         already holds a concurrency slot."""
         agent = JOBS[job][0]
         schema = job_schema(job)
-        key = job_key(job, core)
+        phase = JOBS[job][1]
+        key = job_key(job, core, [instruction, self.cfg.data.get("models", {}).get(phase), self.cfg.data.get("efforts", {}).get(phase)])
         done = self.jobs_dir / f"{key}.json"
         rec: dict[str, Any] = {"job": job, "label": label, "agent": agent, "key": key}
         if job in ROLE:
@@ -505,6 +505,12 @@ class Orchestrator:
             rec.update(dry_run=True, ok=False, input=self.rel(inp), mode=self.mode)
             self.records.append(rec)
             return rec
+        failed = self.jobs_dir / f"{key}.error.json"
+        tries = json.loads(failed.read_text()).get("attempts", 1) if failed.exists() else 0
+        if tries >= self.cfg.limit("job_attempts"):  # a retry budget per input (SRE): the same input is not paid for again
+            rec.update(ok=False, skipped=True, error=f"this {job} job failed {tries} times on the same input ({self.rel(failed)}); it is not started again before its input changes or the record is removed")
+            self.records.append(rec)
+            return {**rec, "output": None}
         write_atomic(inp, json.dumps({**core, **extra}, indent=2, sort_keys=True) + "\n")
         prompt = (
             f'Job: {job}. Follow the section "Job: {job.replace("_", " ")}" of your instructions.\n'
@@ -526,7 +532,8 @@ class Orchestrator:
             self.keep(rec, res["output"])
         else:
             self.records.append(rec)
-            write_atomic(self.jobs_dir / f"{key}.error.json", json.dumps(rec, indent=2) + "\n")
+            answered = rec.get("subtype") in ("success", "error_max_turns", "error_max_budget_usd")  # the agent answered, wrongly
+            write_atomic(failed, json.dumps({**rec, "attempts": tries + answered}, indent=2) + "\n")  # a failure with no answer is infrastructure's: never counted
             self.errors.append(f"job {label}: {rec.get('error')}")
         return {**rec, "output": res.get("output"), "ok": res["ok"]}
 
@@ -1040,7 +1047,7 @@ class Orchestrator:
                 res["stopped"] = "budget"
                 break
             if self.dry:  # the first agent job this item would start, listed and not launched
-                await self.job("test_author", f"{item}:1", {"task": "test_author", "item": item}, {}, "")
+                await self.job("criteria", f"{item}:criteria:1", {"task": "criteria", "item": item}, {}, "")  # stage 2 comes first
                 res["rounds"].append({"item": item, "dry_run": True})
                 continue
             facts: list[dict[str, Any]] = []
@@ -1055,9 +1062,9 @@ class Orchestrator:
             if st == "re-tiered":  # re-planned at the tier its diff showed (QBC-30): queued again
                 tried.discard(item)
                 continue
-            if st != "met":
-                why[item] = st
-                break  # the next item is cut from a HEAD this one did not reach
+            if st != "met":  # it reached nothing on main: the items that do not depend on it go on (no
+                why[item] = st  # head-of-line blocking; the queue holds the ones whose dependencies are not met)
+                continue
             stale = [b["id"] for b in self.state()["bricks"] if b["status"] == "stale"]
             if stale:  # this item's plan commit changed what earlier items were measured with
                 res.setdefault("remeasured", []).extend(await self.measure_all([(i, "HEAD") for i in stale]))
@@ -1122,7 +1129,19 @@ class Orchestrator:
             if i not in plan and self.packet_met(i):
                 continue
             order.append(i)
-        return order
+        held = bhcore.asked_of_owner(self.cfg, {i: self.cited(i) for i in order})  # stage 1: no agent job before its answer
+        return [i for i in order if i not in held]
+
+    def cited(self, item: str) -> list[tuple[str, int, int]]:
+        """The passages the item's packet cites, as ``(file, first line, last line)``."""
+        path = bhpacket.packet_path(self.top, item)
+        out = []
+        for d in ((json.loads(path.read_text()).get("constraints") or {}).get("decisions") or []) if path.is_file() else []:
+            f, _, rng = str(d.get("id", "")).partition(":")
+            a, _, z = rng.partition("-")
+            if a.isdigit():
+                out.append((f, int(a), int(z or a)))
+        return out
 
     def in_progress(self, item: str) -> bool:
         """The state records, for the packet's current bytes, its acceptance tests red by an
@@ -1199,11 +1218,172 @@ class Orchestrator:
                 return p
         return packet
 
-    def tests_review_rules(self, packet: dict[str, Any], what: str) -> list[dict[str, str]]:
-        """The rule a fresh reviewer judges an item's tests by: the spec passages of each criterion,
-        never the code under test."""
-        spec = json.dumps(self.spec_of(packet), ensure_ascii=False)[:6000]
-        return [{"id": "tests-match-spec", "message": f"{what} The criteria and their tests are one specification, judged together (ATDD). Each criterion states a requirement its spec passages make, the criteria together cover what the passages require for the item's goal, and none asks for what they do not; each test checks exactly its criterion, sets up every state its assertions read, and can pass for an implementation that meets the spec. A missing, wrong or untraceable criterion, or a test that cannot pass, checks less than its criterion or was loosened, is S2. Criteria and their spec: {spec}"}]
+    def criteria_admitted(self, item: str, packet: dict[str, Any]) -> bool:
+        """Stage 2's outcome holds: the packet's criteria were committed by their gate (``Reviewed-by``) and
+        have not changed since; criteria a combined gate admitted before 3.1.0 (an admitted plan) hold too."""
+        rel = bhpacket.packet_path(self.top, item).resolve().relative_to(self.top.resolve()).as_posix()
+        if not packet.get("acceptance") or git(self.top, "diff", "--quiet", "HEAD", "--", rel, check=False).returncode:
+            return False
+        if bhcore.trailer(git(self.top, "log", "-1", "--format=%B", "--", rel).stdout, bhcore.REVIEWED) is not None:
+            return True
+        plan, digest = bhcore.plan_commit(self.top, item), hashlib.sha256(bhpacket.packet_path(self.top, item).read_bytes()).hexdigest()
+        said = git(self.top, "log", "-1", "--format=%B", plan).stdout if plan else ""
+        return bool(plan) and bhcore.admitted(self.top, plan) and (bhcore.trailer(said, "Packet: ") or "").endswith(f"@{digest}")  # an older combined gate's, for this very packet
+
+    async def rounds(self, item: str, budget: Any, author: Any, validate: Any, feedback: list[Any], facts: list[dict[str, Any]], work: Any = None) -> tuple[str, Any]:
+        """The one author loop every stage runs (decision 0006; ETVX; maker-checker): the author's work, then its
+        validation (the program's checks first, then a validator that did not write it), back to the same
+        author with the findings, or forward. ``author(rnd, feedback)`` returns its work or a status that ends
+        the stage (``waiting`` on an upstream claim, ``unmet``); ``validate(work)`` returns the findings (none:
+        ``admitted``) or such a status. ``budget``: a count, or what is left of one kept elsewhere (the
+        builder's, per plan commit); spent, the stage returns ``spent`` and its last findings, and its caller
+        stops the item for its owner (``stop_for_owner``)."""
+        rnd = 0
+        while (budget() if callable(budget) else budget - rnd) > 0:
+            rnd += 1
+            if work is None:
+                work = await author(rnd, feedback)
+                if isinstance(work, str):
+                    return work, None
+            feedback = await validate(work)
+            if isinstance(feedback, str):
+                return feedback, work
+            if not feedback:
+                return "admitted", work
+            facts += [{"kind": "gate_refused", "item": item, "detail": f"round {rnd}: {f.get('id')}: {str(f.get('error', ''))[:400]}"} for f in feedback[:5] if isinstance(f, dict)]  # why, in the run's report
+            work = None
+        return "spent", feedback  # the last findings, for the owner's question
+
+    async def criteria_stage(self, item: str, packet: dict[str, Any], facts: list[dict[str, Any]], feedback: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+        """Stage 2 (decision 0006): the criteria author writes the criteria and their gate validates them, in
+        the one loop; a requirement no test can verify is claimed upstream to the owner (``spec_gaps``, stage
+        1). Criteria never judged (an older release's) go through their gate as they are first. Returns the
+        stage's status (``admitted``, ``waiting``, ``stuck``, ``unmet``) and the packet."""
+
+        async def write(rnd: int, feedback: list[Any]) -> Any:
+            core = {"task": "criteria", "item": item, "packet": packet, "rules": self.stage_rules("criteria", packet), "feedback": feedback}
+            j = await self.job("criteria", f"{item}:criteria:{rnd}", core, {}, f"Write the acceptance criteria of packet {item}.", cwd=self.top)
+            if not j["ok"]:
+                return "unmet"
+            gaps = j["output"].get("spec_gaps") or []
+            back = self.ask_owner(packet, gaps, facts)
+            return "waiting" if gaps and not back else {"acceptance": j["output"]["acceptance"], "back": back}
+
+        async def check(work: dict[str, Any]) -> Any:
+            return work["back"] or (await self.gate("criteria", {**packet, "acceptance": work["acceptance"]}, "", {}, "", facts))[0]
+
+        first = {"acceptance": packet["acceptance"], "back": []} if packet.get("acceptance") and not feedback else None
+        st, work = await self.rounds(item, self.cfg.limit("gate_rounds"), write, check, feedback, facts, first)
+        if st == "spent":
+            return self.stop_for_owner(item, "its criteria (traced to their passages, reviewed against them)", work, facts), packet
+        return st, ({**packet, "acceptance": work["acceptance"]} if st == "admitted" else packet)
+
+    async def claim_criteria(self, packet: dict[str, Any], claims: list[dict[str, str]], facts: list[dict[str, Any]]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+        """A test writer's claim that admitted criteria cannot be tested as written, taken upstream to their
+        author (stage 2), who decides; the decision goes back to the claimant as its feedback, so its next
+        answer is to that decision, never the same input again. Returns the stage's status, the packet and
+        the feedback."""
+        before = json.dumps(packet.get("acceptance"), sort_keys=True)
+        st, packet = await self.criteria_stage(packet["id"], packet, facts, [{"id": c["criterion"], "error": f"the test writer finds it cannot be tested as written: {c['evidence']}"} for c in claims])
+        kept = json.dumps(packet.get("acceptance"), sort_keys=True) == before
+        return st, packet, [
+            {"id": c["criterion"], "error": bhcore._teach("criteria-claim", f"{c['criterion']}: its author {'kept it as written' if kept else 'corrected the criteria'}", "test the admitted criteria as they now read", "claim a criterion only with a passage it contradicts")}
+            for c in claims
+        ]
+
+    def stop_for_owner(self, item: str, what: str, last: list[Any] | None, facts: list[dict[str, Any]]) -> str:
+        """A stage that spent its budget stops its item for its owner (a dead-letter queue with an owner; andon):
+        an owner question that holds the item and names the last findings. The owner's ruling, recorded with
+        bh-answer, joins the item's packet (``with_answers``): its author and its validator both read it, and
+        the changed input is a new attempt. An unchanged input is never sampled again for another verdict."""
+        found = "; ".join(str(f.get("error", "") if isinstance(f, dict) else f) for f in last or [])[:600]
+        path = bhpacket.packet_path(self.top, item).resolve()
+        if path.is_file() and path.is_relative_to(self.cfg.dir.resolve()):
+            self.write_gaps([{"kind": "unmet-after-rounds", "tag": "owner-decides", "summary": f"{item}: {what} did not pass in its budget; last findings: {found or 'none recorded'}. Rule on it with bh-answer: the ruling joins its packet, and its author and reviewer act on it", "evidence": [{"file": path.relative_to(self.cfg.dir.resolve()).as_posix(), "line": 1}], "blocks": [item]}], f"stuck:{item}")
+        facts.append({"kind": "stuck", "item": item, "detail": f"{what} did not pass in its budget; its owner rules on it (owner_questions, bh-answer)"})
+        return "stuck"
+
+    def with_answers(self, packet: dict[str, Any]) -> dict[str, Any]:
+        """The packet with the owner's answers to its questions and rulings on its stuck stages (``bh-answer``)
+        among its cited passages (one
+        owner of an item's requirement, NO-20): the author's input, and its job's cache key, change with them."""
+        cited = packet.setdefault("constraints", {}).setdefault("decisions", [])
+        new = [
+            {"id": d["id"], "text": f"The owner's answer to \"{d.get('question', '')}\": {d.get('answer', '')} ({d.get('source', '')})"}
+            for d in bhcore.load_decisions(self.cfg)
+            if str(d.get("gap", "")).startswith((f"spec:{packet['id']}:", f"stuck:{packet['id']}:")) and d["id"] not in {c.get("id") for c in cited}
+        ]
+        if new:
+            cited += new
+            write_atomic(bhpacket.packet_path(self.top, packet["id"]), json.dumps(packet, indent=2) + "\n")
+        return packet
+
+    def ask_owner(self, packet: dict[str, Any], gaps: list[dict[str, str]], facts: list[dict[str, Any]], held: str = "") -> list[dict[str, Any]]:
+        """A requirement no test can verify without an owner decision (the test author's ``spec_gaps``) goes
+        back to its owner (spec §0 G4; ISO/IEC/IEEE 29148; INVEST's Testable): each gap must cite a line of a
+        passage the packet cites (checked here), and becomes an owner question that holds the item (and
+        ``held``, a builder's item whose claim named this test) for its answer (``bhcore.asked_of_owner``).
+        The owner grades the claim (P6). No gaps clears the item's earlier questions. Returns the author's
+        feedback, teaching, for a gap that cites no such line; empty when asked."""
+        item, source = packet["id"], f"spec:{packet['id']}"
+        if not gaps:
+            if any(g.get("source") == source for g in bhcore._gaps_doc(self.cfg)["gaps"]):
+                self.write_gaps([], source)
+            return []
+        cited = {}
+        for d in (packet.get("constraints") or {}).get("decisions") or []:
+            f, _, rng = str(d.get("id", "")).partition(":")
+            a, _, b = rng.partition("-")
+            if a.isdigit():
+                for n, text in enumerate(str(d.get("text", "")).splitlines(), int(a)):
+                    cited[f"{f}:{n}"] = text.strip()
+        bad = [g["passage"] for g in gaps if not cited.get(g["passage"].removeprefix("./"))]
+        if bad:
+            return [{"id": item, "error": bhcore._teach("spec-gap", f"spec gap {p} cites no line of a passage {item}'s packet cites", f"cite a line of one of them ({', '.join(sorted({k.rpartition(':')[0] for k in cited})) or 'none'})", "ask only what the item's own requirement leaves open")} for p in bad]
+        asked = [
+            {"kind": "untestable-requirement", "tag": "owner-decides", "summary": f"{item}: {g['question']}", "evidence": [{"file": g["passage"].removeprefix("./").rpartition(":")[0], "line": int(g["passage"].rpartition(":")[2]), "quote": cited[g["passage"].removeprefix("./")]}], "blocks": sorted({item, held} - {""})}
+            for g in gaps
+        ]
+        rejected = self.write_gaps(asked, source).get("rejected")
+        if rejected:  # asked whole or not at all
+            self.write_gaps([], source)
+            return [{"id": item, "error": bhcore._teach("spec-gap", f"spec gap {r['gap'].get('evidence')}: {r['reason']}", "cite the passage as the document holds it", "copy the file:line from the packet's passages")} for r in rejected]
+        facts.append({"kind": "waiting", "item": item, "detail": f"{item} waits for its owner: {len(asked)} requirement(s) no test can verify without an owner decision (owner_questions); answer each with bh-answer and the next run writes its tests"})
+        return []
+
+    def stage_rules(self, stage: str, packet: dict[str, Any]) -> list[dict[str, str]]:
+        """What a stage's validator checks (decision 0006), stated once: its author gets the same text in its
+        input. Each stage is judged against its upstream artifact only (the V-model, IEEE 1012): the criteria
+        against the cited passages, the tests against the admitted criteria. A defect is one more item: its
+        finder's evidence is in its packet, the criteria author's input (ISO/IEC/IEEE 29119-3)."""
+        if stage == "criteria":
+            passages = json.dumps((packet.get("constraints") or {}).get("decisions") or [], ensure_ascii=False)[:6000]
+            return [{"id": "criteria-match-spec", "message": "The diff writes the item's acceptance criteria, judged against the cited passages only (ISO/IEC/IEEE 29148). Each criterion states one requirement a passage makes, unambiguous and verifiable, and traces to that passage; together they cover every requirement the passages make for the item's goal and ask for nothing they do not; none contradicts another, a passage or a decision record. A missing, wrong, contradictory, unverifiable or untraceable criterion is S2. Passages: " + passages}]
+        if stage == "tests":  # the only other stage a fresh reviewer judges
+            rulings = [d for d in (packet.get("constraints") or {}).get("decisions") or [] if str(d.get("id", "")).startswith("D-")]
+            crit = json.dumps([*packet.get("acceptance", []), *rulings], ensure_ascii=False)[:6000]  # the criteria, and the owner's rulings on them
+            return [{"id": "tests-match-criteria", "message": "The diff writes or corrects the item's tests, judged against its admitted criteria only (they were validated against the spec): each test checks exactly its criterion, sets up every state its assertions read, and can pass for an implementation that meets the criterion. A test that checks less or other than its criterion, reads state it does not set up, or cannot pass is S2. Criteria: " + crit}]
+
+    @staticmethod
+    def untraced(packet: dict[str, Any]) -> list[str]:
+        """Criteria that trace to no passage the packet cites (traceability, ISO/IEC/IEEE 29148: a criterion
+        asks only what a passage requires), read from the criteria's own ``traces_to``. A packet that cites no
+        passage has its goal as its one requirement, which only its reviewer can trace to."""
+        ranges, rulings = [], set()  # the cited spec lines; the owner's rulings refine them and may be traced to too
+        for d in (packet.get("constraints") or {}).get("decisions") or []:
+            f, _, rng = str(d.get("id", "")).partition(":")
+            a, _, b = rng.partition("-")
+            if a.isdigit():
+                ranges.append((f, int(a), int(b or a)))
+            else:
+                rulings.add(str(d.get("id")))
+        out: list[str] = []
+        for c in packet.get("acceptance", []) if ranges else []:
+            for t in c.get("traces_to", []):
+                f, _, n = str(t).rpartition(":")
+                if str(t) not in rulings and not any(f == rf and n.isdigit() and a <= int(n) <= b for rf, a, b in ranges):
+                    out.append(bhcore._teach("criteria", f"{c.get('id')} traces to {t}, no passage the packet cites", "trace it to the line of the cited passage that makes the requirement", "a criterion asks only what a cited passage requires"))
+        return out
 
     def rounds_left(self, item: str, digest: str, budget: int) -> int:
         """The builder rounds left on the item's current plan commit (a retry budget per attempt identity,
@@ -1212,11 +1392,11 @@ class Orchestrator:
         plan = bhcore.plan_commit(self.top, item)
         return budget - sum(1 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest and j.get("plan") == plan)
 
-    async def review_tests(self, packet: dict[str, Any], base: str, sha: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None) -> tuple[list[str], str]:
-        """A fresh reviewer judges a change to the item's tests (``base..sha``) against the spec passages
-        its criteria trace to (P6; static testing, ISO/IEC/IEEE 29119). Returns the blocking findings
-        (empty when admitted) and the review's digest."""
-        review = {"id": packet["id"], "kind": "slice", "verifier": {"rules": self.tests_review_rules(judge_by or packet, "The diff writes or corrects tests of the item.")}, "constraints": {}}
+    async def review_tests(self, packet: dict[str, Any], base: str, sha: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, stage: str = "tests") -> tuple[list[str], str]:
+        """A fresh reviewer judges a stage's outcome (``base..sha``) against its upstream artifact only
+        (``stage_rules``; P6; static testing, ISO/IEC/IEEE 29119). Returns the blocking findings (empty when
+        admitted) and the review's digest."""
+        review = {"id": packet["id"], "kind": "slice", "verifier": {"rules": self.stage_rules(stage, judge_by or packet)}, "constraints": {}}
         digest = hashlib.sha256(json.dumps(review, sort_keys=True).encode()).hexdigest()
         forced = [{"domain": "acceptance-tests", "detail": "the item's tests, judged against their spec before any build uses them"}]
         log = await self.review_diff(review, digest, base, sha, "design-affecting", facts, record=False, forced=forced)
@@ -1226,10 +1406,14 @@ class Orchestrator:
         # its author judges each finding against the spec, so it gets them whole, never a prompt line
         return ([] if adm["admitted"] else bhreview.whole(log) or adm["blocking"]), digest
 
-    async def commit_tests(
-        self, packet: dict[str, Any], digest: str, files: dict[str, str], note: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
+    async def gate(
+        self, stage: str, packet: dict[str, Any], digest: str, files: dict[str, str], note: str, facts: list[dict[str, Any]], judge_by: dict[str, Any] | None = None, red: bool = False
     ) -> tuple[list[dict[str, Any]], bool]:
-        """The one gate every change to an item's tests passes (decision 0005), whoever asked for it (the
+        """The one gate every outcome of stages 2 and 3 passes (decisions 0005, 0006), before the next stage.
+        ``criteria``: the program checks the packet's contract and that each criterion traces to a cited
+        passage, a fresh reviewer judges them against the passages only, and the admitted packet is
+        committed on main with its verdict (``Reviewed-by``). ``tests`` (``regression`` for a defect's row),
+        whoever asked for it (the
         first authoring, a review's finding, a builder's claim): (1) every file must be the test author's
         (``bhcore.owner_of``); (2) the candidate commit is made off the item's branch; (3) the red run
         measures it as its own plan; (4) a fresh reviewer judges its diff against the spec; (5) only then
@@ -1239,6 +1423,19 @@ class Orchestrator:
         candidate (a correction, red first, TDD), so a correction that passes with no build is refused. Returns the author's feedback (empty when admitted) and whether
         every criterion already passes at it (built before)."""
         root, item = self.top, packet["id"]
+        if stage == "criteria":
+            errs = [bhpacket.teaching(e) for e in bhpacket.validate_packet(packet)] + self.untraced(packet)
+            if errs:  # the program's checks first (P3)
+                return [{"id": item, "error": e} for e in errs[:5]], False
+            path, text = bhpacket.packet_path(root, item), json.dumps(packet, indent=2) + "\n"
+            head = git(root, "rev-parse", "HEAD").stdout.strip()
+            cand = bhcore.commit_on_ref(root, None, head, {path.resolve().relative_to(root.resolve()).as_posix(): text}, f"brick-harness: packet {item}")
+            blocking, rdig = await self.review_tests(packet, head, cand, facts, stage="criteria")
+            if blocking:
+                return [{"id": item, "error": b} for b in blocking], False
+            write_atomic(path, text)
+            self.commit(f"packet {item}\n\n{bhcore.REVIEWED}{rdig}")  # stage 2's outcome, admitted on main
+            return [], False
         accept = packet.get("verifier", {}).get("acceptance_paths") or [bhpacket.acceptance_file(packet)]
         foreign = [p for p in files if bhcore.owner_of(self.cfg, accept, p) != "test-author"]
         if foreign:
@@ -1266,7 +1463,7 @@ class Orchestrator:
         if not feedback and met and red:  # passes with no build: it no longer checks the item's change
             feedback = [{"id": p, "error": f"the corrected {p} lets every criterion of {item} pass with no build -> keep each criterion's check; correct only what the spec passage says is wrong"} for p in files]
         if not feedback:
-            blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by)
+            blocking, rdig = await self.review_tests(packet, tip, cand, facts, judge_by, stage)
             feedback = [{"id": next(iter(files)), "error": b, "spec": self.spec_of(judge_by or packet)} for b in blocking]
         if feedback:  # refused: kept on the branch with its findings (a draft), so a later run resumes from it
             publish(bhcore.plan_message(item, packet_id, note, refused=[str(f.get("error", "")) for f in feedback], by=rdig))
@@ -1346,105 +1543,97 @@ class Orchestrator:
             return "met"
         if defect and planned:  # QBC-108: a later defect is measured once, when it is planned
             facts += self.defect_misses(item)
-        job = "regression_row" if defect and packet.get("found_by") == "reviewer" else "test_author"
+        job, stage = "test_author", "tests"  # every item, a defect too, through stages 2 and 3 (decision 0006)
         test_path = bhpacket.acceptance_file(packet)
         rounds = range(1, int(self.cfg.data.get("max_rounds", 3)) + 1)
+        packet = self.with_answers(packet)  # stage 1's answers to its questions are cited passages too
         digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
-        # the item's tests pass one gate (``commit_tests``, decision 0005) before any build; whether a plan
-        # commit passed it is read from the commit itself. A plan the gate has not admitted (a restart, a
-        # plan made before 2.5.0) goes through the gate as it is first; the author writes only when asked.
+        # each stage's outcome holds only for the upstream outcome it was validated against (decision 0006):
+        # admitted tests for the packet, the criteria with them, their plan commit says which (``Packet``)
         plan = bhcore.plan_commit(root, item)
-        admitted = bool(plan) and bhcore.admitted(root, plan)
+        said = git(root, "log", "-1", "--format=%B", plan).stdout if plan else ""
+        admitted = bool(plan) and bhcore.admitted(root, plan) and (bhcore.trailer(said, "Packet: ") or "").endswith(f"@{digest}")
+        if not admitted and not self.criteria_admitted(item, packet):  # stage 2 before 3
+            st, packet = await self.criteria_stage(item, packet, facts, [])
+            if st != "admitted":
+                return st
+            digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
+        found = bhcore.refusal(said) if plan and not admitted else None
         code = self.plan_file(item, test_path) if plan and not admitted else None
-        feedback: list[dict[str, Any]] = []
-        found = bhcore.refusal(git(root, "log", "-1", "--format=%B", plan).stdout) if plan and not admitted else None
-        if found is not None:  # the gate refused this version on an earlier run: its author answers those findings first
-            feedback = [{"id": test_path, "error": f} for f in found]
-        last_code, met, rnd = code, False, 0
-        if found is not None:
-            code = None
-        for rnd in [] if admitted else range(1, self.cfg.limit("gate_rounds") + 1):
-            if code is None:
-                core = {
-                    "task": job,
-                    "item": item,
-                    "packet": packet,
-                    "test_path": test_path,
-                    "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"),
-                    "spec": self.spec_of(packet),
-                    "feedback": feedback,
-                    **({"test_code": last_code} if last_code is not None else {}),
-                }
-                j = await self.job(job, f"{item}:{rnd}", core, {}, f"Write the acceptance criteria and tests of packet {item}.", cwd=root)
-                if not j["ok"]:
-                    return "unmet"
-                packet = {**packet, "acceptance": j["output"]["acceptance"]}
-                errs = bhpacket.validate_packet(packet)
-                if errs:  # outside the packet contract: back to the author with the teaching
-                    facts += [{"kind": "gap", "item": item, "detail": bhpacket.teaching(e)} for e in errs[:5]]
-                    feedback = [{"id": item, "error": bhpacket.teaching(e)} for e in errs[:5]]
-                    continue
-                write_atomic(bhpacket.packet_path(root, item), json.dumps(packet, indent=2) + "\n")
-                packet, raw, cap_facts, _ = bhpacket.assemble(root, item)  # the plan commit holds the bytes the builder gets
-                facts += [{**f, "item": item} for f in cap_facts]
-                digest = bhpacket.custody_store(root, raw)
-                self.stamp(j, packet_sha256=digest)
-                code = j["output"]["test_code"]
-            feedback, met = await self.commit_tests(packet, digest, {test_path: code}, "", facts)
-            if not feedback:
-                admitted = True
-                break
-            facts += [{"kind": "gate_refused", "item": item, "detail": f"round {rnd}: {f.get('id')}: {str(f.get('error', ''))[:400]}"} for f in feedback[:5]]  # why, in the run's report
-            last_code, code = code, None
-        if admitted:  # the criteria reach main once judged with their tests; the tests stay on the item's branch
-            self.commit(f"packet {item}")
+        t = {"packet": packet, "digest": digest, "last": code, "met": False}
+
+        async def write(rnd: int, feedback: list[Any]) -> Any:  # stage 3's author (a defect's reviewer writes its row)
+            core = {"task": job, "item": item, "packet": t["packet"], "test_path": test_path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "spec": self.spec_of(t["packet"]), "rules": self.stage_rules(stage, t["packet"]), "feedback": feedback, **({"test_code": t["last"]} if t["last"] is not None else {})}
+            j = await self.job(job, f"{item}:{rnd}", core, {}, f"Write the tests of the admitted criteria of packet {item}.", cwd=root)
+            if not j["ok"]:
+                return "unmet"
+            if j["output"].get("criteria_defects"):
+                return {"claims": j["output"]["criteria_defects"]}
+            t["packet"], raw, cap_facts, _ = bhpacket.assemble(root, item)  # the plan commit holds the bytes the builder gets
+            facts.extend({**f, "item": item} for f in cap_facts)
+            t["digest"] = bhpacket.custody_store(root, raw)
+            self.stamp(j, packet_sha256=t["digest"])
+            return {"code": j["output"]["test_code"]}
+
+        async def check(work: dict[str, Any]) -> Any:  # stage 3's validation; a criteria defect is claimed upstream
+            if "claims" in work:
+                st, t["packet"], back = await self.claim_criteria(t["packet"], work["claims"], facts)
+                return st if st != "admitted" else back
+            if "errs" in work:
+                return work["errs"]
+            back, t["met"] = await self.gate(stage, t["packet"], t["digest"], {test_path: work["code"]}, "", facts)
+            t["last"] = work["code"]
+            return back
+
         if not admitted:
-            facts.append({"kind": "stuck", "item": item, "detail": f"{item}'s tests did not pass their gate (red by assertion, reviewed against their spec) in {rnd} rounds; the last version is on {bhpacket.PLAN_REF.format(item=item)} with its findings, and the next run resumes from it"})
-            return "stuck"
-        if met:  # the acceptance tests pass at the admitted plan commit: built before, nothing to build
+            resume = {"code": code} if code is not None and found is None else None  # a version never judged: its gate first
+            st, last = await self.rounds(item, self.cfg.limit("gate_rounds"), write, check, [{"id": test_path, "error": f} for f in found or []], facts, resume)
+            if st == "spent":  # the last version is on its branch with its findings
+                return self.stop_for_owner(item, "its tests (red by assertion, reviewed against their criteria)", last, facts)
+            if st != "admitted":
+                return st
+        packet, digest = t["packet"], hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
+        self.commit(f"packet {item}")  # the tests stay on the item's branch
+        if t["met"]:  # the acceptance tests pass at the admitted plan commit: built before, nothing to build
             self.program_step("measurer", item, datetime.now(UTC), digest, 0)  # the measurer's verdict: met at the plan
             return await self.met_at_plan(item)
-        # L4 then L5, in rounds (QBC-51): a measurer miss, or a critical or major review finding of a
-        # met build, goes back to the same builder in its clone with those messages only.
-        feedback: list[str] = []
-        met_sha = None
-        base = self.on_awaiting(self.carry_build(item), item)  # the last build, carried; a defect fix on the build it fixes
-        digest = hashlib.sha256(bhpacket.packet_path(root, item).read_bytes()).hexdigest()
-        rnd = 1 + max((j.get("round") or 0 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest), default=0)
-        while self.rounds_left(item, digest, len(rounds)) > 0:
-            code, out, err = bhpacket.launch_builder(root, item, self.job_usd("build"), feedback, base, rnd)
-            built = (
-                json.loads(out)
-                if code == 0
-                else {"facts": [{"kind": "gap", "item": item, "detail": err.strip()}], "jobs": []}
-            )
-            facts += built["facts"]
-            for b in built["jobs"]:
-                self.spent["cost_usd"] += b.get("cost_usd", 0)
-                self.spent["tokens"] += b.get("tokens", 0)
-                self.keep(b)
-            if code:
-                break
-            sha, feedback, tier = await self.measure_packet(root, packet, facts)
+        # stage 4 (L4 then L5, QBC-51): the measurer, and the review of a met build, validate; a miss or a
+        # critical or major finding goes back to the same builder in its clone; a test defect is claimed upstream
+        b = {"base": self.on_awaiting(self.carry_build(item), item), "met": None}  # the last build, carried
+
+        async def build(rnd: int, feedback: list[Any]) -> Any:
+            n = 1 + max((j.get("round") or 0 for j in self.recorded(item) if j.get("role") == "builder" and j.get("packet_sha256") == digest), default=0)
+            code, out, err = bhpacket.launch_builder(root, item, self.job_usd("build"), feedback, b["base"], n)
+            built = json.loads(out) if code == 0 else {"facts": [{"kind": "gap", "item": item, "detail": err.strip()}], "jobs": []}
+            facts.extend(built["facts"])
+            for job_ in built["jobs"]:
+                self.spent["cost_usd"] += job_.get("cost_usd", 0)
+                self.spent["tokens"] += job_.get("tokens", 0)
+                self.keep(job_)
+            return "unmet" if code else built
+
+        async def measure(built: dict[str, Any]) -> Any:
+            sha, back, tier = await self.measure_packet(root, packet, facts)
             if tier:  # re-planned at the tier its diff showed: built again from that packet
                 return "re-tiered"
-            met_sha = sha or met_sha  # a later round that misses never undoes a met build
-            rnd += 1
-            if not sha and built.get("test_defects"):  # the builder says a failing test is wrong
+            b["met"] = sha or b["met"]  # a later round that misses never undoes a met build
+            if not sha and built.get("test_defects"):  # the builder says a failing test is wrong: its author decides
                 taught, fixed = await self.test_defects(packet, digest, built["test_defects"], facts)
-                if fixed is None:  # the item stops for its owner
-                    return "stuck"
-                if fixed:  # its author corrected it: a new plan commit, so its own round budget; the build carried
-                    base = self.on_awaiting(self.carry_build(item), item)
-                feedback = taught + feedback
-            if not feedback:
-                break
-        if met_sha:  # findings never change met (P4); they decide admission to main (QBC-118)
-            return await self.enter_main(root, packet, met_sha, facts)
-        if feedback or self.rounds_left(item, digest, len(rounds)) <= 0:
-            facts.append(
-                {"kind": "stuck", "item": item, "detail": f"{item} reached the round limit of {len(rounds)} builder rounds for this packet; a changed packet or a higher max_rounds starts more"}
-            )
+                if fixed is None:  # the item stops for its owner: waiting on its questions, else stuck
+                    return "waiting" if item in bhcore.asked_of_owner(self.cfg, {item: self.cited(item)}) else "stuck"
+                if fixed:  # a new plan commit, so its own round budget; the build carried
+                    b["base"] = self.on_awaiting(self.carry_build(item), item)
+                back = taught + back
+            return back
+
+        st, last = await self.rounds(item, lambda: self.rounds_left(item, digest, len(rounds)), build, measure, [], facts)
+        if st in ("re-tiered", "waiting", "stuck"):  # as before: an upstream stop comes first
+            return st
+        if b["met"]:  # findings never change met (P4); they decide admission to main (QBC-118)
+            return await self.enter_main(root, packet, b["met"], facts)
+        if st == "spent":
+            facts.append({"kind": "stuck", "item": item, "detail": f"{item} reached the round limit of {len(rounds)} builder rounds for this packet; a changed packet or a higher max_rounds starts more"})
+            self.stop_for_owner(item, f"its build ({len(rounds)} builder rounds)", last, facts)
         return "unmet"
 
     def red_on_branch(
@@ -1507,7 +1696,7 @@ class Orchestrator:
         decision 0005) goes back to the builder. Each other claim goes, with the builder's evidence whole
         and the program's own facts on the test (ISO/IEC/IEEE 29119-3), to the author, who decides by the
         spec passages first: it keeps the test (the claim is refused, the round stays spent) or corrects it
-        through the one gate (``commit_tests``: red, reviewed, published), which gives the item a new plan
+        through the one gate (``gate``: red, reviewed, published), which gives the item a new plan
         commit and so a new round budget. Past ``limits.test_corrections`` corrections (the item's, whatever
         test each fixed) the item stops for its owner. Returns the builder's lines and whether a test was corrected, or None when the item stops."""
         root, item = self.top, packet["id"]
@@ -1565,19 +1754,38 @@ class Orchestrator:
             ]
             now = self.plan_file(item, path)  # the file as this item's suite runs it
             gov = self.governing(packet, path)  # its own packet's author decides, by that packet's spec
-            core = {"task": "test_author", "item": gov["id"], "packet": gov, "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "spec": self.spec_of(gov), "feedback": fb, **({"test_code": now} if now is not None else {})}
-            j = await self.job("test_author", f"{gov['id']}:test-defect:{item}:{sha(path)[:8]}", core, {}, f"Review the test {path} the feedback names against the spec, and correct it only if it is wrong.", cwd=root)
-            said = (j.get("output") or {}).get("decision") or {}
-            why = f"its author kept it: {said.get('reason', 'no reason given')} ({said.get('passage', 'no passage named')})"
-            # kept when the author says so (its decision is the one answer); unchanged bytes are no correction
-            if not j["ok"] or said.get("verdict") != "correct" or j["output"]["test_code"] == now:
-                for t, _, _, _ in tests:
-                    record(t, False, f"{t}: {why}", "make the failing tests pass in your owned paths", "claim a test only when its spec passage says otherwise")
-                continue
-            feedback, _ = await self.commit_tests(packet, digest, {path: j["output"]["test_code"]}, f"the tests of {gov['id']} {CLAIMED} ({path})", facts, judge_by=gov, red=True)
-            if feedback:  # the correction did not pass the gate: the owner decides between the author and its reviewer
-                facts.append({"kind": "stuck", "item": item, "detail": f"the correction of {path} did not pass the gate: " + "; ".join(str(f.get("error", "")) for f in feedback)[:300]})
+            g = {"gov": gov, "fixed": False}  # the claim's answer, in the one loop: stage 3's author decides it
+
+            async def answer(rnd: int, feedback: list[Any], path: str = path, now: str | None = now, g: dict[str, Any] = g) -> Any:
+                core = {"task": "test_author", "item": g["gov"]["id"], "packet": g["gov"], "test_path": path, "test_command": self.cfg.inferred.get("test", {}).get("value", "pytest"), "spec": self.spec_of(g["gov"]), "rules": self.stage_rules("tests", g["gov"]), "feedback": feedback, **({"test_code": now} if now is not None else {})}
+                j = await self.job("test_author", f"{g['gov']['id']}:test-defect:{item}:{sha(path)[:8]}:{rnd}", core, {}, f"Review the test {path} the feedback names against the spec, and correct it only if it is wrong.", cwd=root)
+                return j["output"] if j["ok"] else "unmet"
+
+            async def judge(out: dict[str, Any], path: str = path, now: str | None = now, g: dict[str, Any] = g) -> Any:
+                if out.get("criteria_defects"):  # an upstream defect: the criteria's author decides it (stage 2)
+                    st, g["gov"], back = await self.claim_criteria(g["gov"], out["criteria_defects"], facts)
+                    return st if st != "admitted" else back
+                said = out.get("decision") or {}
+                if not said:  # its author decides every claim (P6): an answer without one goes back to it
+                    return [{"id": path, "error": bhcore._teach("test-defect", "the answer to the claim names no decision", "return decision: verdict keep or correct, the spec passage and the reason", "answer every claim with its decision")}]
+                if said.get("verdict") != "correct" or out.get("test_code") == now:  # kept: unchanged bytes are no correction
+                    return []
+                back, _ = await self.gate("tests", packet, digest, {path: out["test_code"]}, f"the tests of {g['gov']['id']} {CLAIMED} ({path})", facts, judge_by=g["gov"], red=True)
+                g["fixed"] = not back
+                return back
+
+            st, out = await self.rounds(item, self.cfg.limit("gate_rounds"), answer, judge, fb, facts)
+            if st != "admitted":  # the author did not finish, or the owner decides: nothing is refused for it
+                if st == "spent":
+                    self.stop_for_owner(item, f"the answer to its builder's claim on {path}", out, facts)
+                elif st == "unmet":
+                    facts.append({"kind": "stuck", "item": item, "detail": f"the author of {path} did not answer the claim of {item}'s builder; nothing is refused, and the next run asks again"})
                 return taught, None
+            if not g["fixed"]:
+                said = out.get("decision") or {}
+                for t, _, _, _ in tests:
+                    record(t, False, f"{t}: its author kept it: {said.get('reason', 'no reason given')} ({said.get('passage', 'no passage named')})", "make the failing tests pass in your owned paths", "claim a test only when its spec passage says otherwise")
+                continue
             fixed = True
             for t, _, _, kind in tests:
                 record(t, True, f"{t} was wrong ({kind})", "its author corrected it; build again on the corrected tests", "claim a test defect only with that evidence")
@@ -2005,7 +2213,7 @@ class Orchestrator:
         if self.dry:
             return
         bhtracker.append_items(self.cfg, [d])
-        bhcore.add_test_targets(self.cfg, d["id"])  # met when its regression row passes
+        bhcore.add_test_targets(self.cfg, d["id"])  # met when its regression test passes
         self.commit(f"defect {d['id']}")
 
     def replan(self, packet: dict[str, Any], tier: str) -> None:
@@ -2175,7 +2383,7 @@ def result_doc(cmd: str, r: dict[str, Any]) -> dict[str, Any]:
             if x.get("status") != "dry-run"
         }.values()
     )
-    verdict = lambda st: st if st in ("met", "unmet", "stuck") else "unmet"  # noqa: E731
+    verdict = lambda st: st if st in ("met", "unmet", "stuck", "waiting") else "unmet"  # noqa: E731
     jobs = []
     for j in r.get("jobs", []):
         tok = j.get("tokens") or 0

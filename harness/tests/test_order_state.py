@@ -25,11 +25,12 @@ def test_a_restart_skips_the_recorded_author_and_continues_the_rounds(toy, fake)
     rounds = builder_rounds(first)
     assert [r for _, r in rounds] == [1, 2] and len({i for i, _ in rounds}) == 2  # one id per round
 
+    stuck = [f for r in first["phases"]["rounds"] for f in r["facts"] if f["kind"] == "stuck"]
+    assert stuck and "round limit of 2" in stuck[0]["detail"]
     second = run(orch(toy).run(skip=["gaps", "plan", "harvest"]))
     assert [c for c in fake.calls() if c["agent"] == "harness-test-author"] == authors  # recorded done: not relaunched
-    assert builder_rounds(second) == []  # the packet's rounds are spent across runs
-    stuck = [f for r in second["phases"]["rounds"] for f in r["facts"] if f["kind"] == "stuck"]
-    assert stuck and "round limit of 2" in stuck[0]["detail"]
+    assert builder_rounds(second) == []  # the packet's rounds are spent across runs: it waits for its owner's ruling
+    assert [q for q in second["owner_questions"] if q["summary"].startswith("json-writer: its build")]
     assert bhmetrics.job_totals(toy / ".brick-harness" / "out")["json-writer"]["rounds"] == 2  # computed, not stored
 
 

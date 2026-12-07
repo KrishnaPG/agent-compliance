@@ -184,7 +184,7 @@ def spec_for(fake, reviews, builds):
         outputs_by_item={"harness-test-author": STRICT},
         outputs={"harness-reviewer": {"findings": []}},  # every other item's tests review admits its tests
         # json-writer's first review is its tests' gate, which admits them; then one reply per build review
-        rounds_by_item={"harness-reviewer": {"json-writer": [{"output": {"findings": f}} for f in [[], *reviews]]}},
+        rounds_by_item={"harness-reviewer": {"json-writer": [{"output": {"findings": f}} for f in [[], [], *reviews]]}},  # criteria, tests, then the build's reviews
         files_seq={"harness-builder": [{"src/json_writer.py": b} for b in builds]},
     )
 
@@ -205,7 +205,7 @@ def test_a_major_finding_goes_back_to_the_same_builder_then_merges(toy, fake):
     res = run(o.run())
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     jw = [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
-    assert jw == ["test_author", "red_run", "review", "builder", "measurer", "review", "builder", "measurer", "review", "merge"]
+    assert jw == ["criteria", "review", "test_author", "red_run", "review", "builder", "measurer", "review", "builder", "measurer", "review", "merge"]
     builders = [c for c in fake.calls() if c["agent"] == "harness-builder"]
     assert len({c["cwd"] for c in builders}) == 1  # the same clone, the same builder's work
     assert builders[0]["stdin"] == bhpacket.LAUNCH_PROMPT
@@ -217,7 +217,7 @@ def test_a_major_finding_goes_back_to_the_same_builder_then_merges(toy, fake):
     ]
     assert inp["diff"].startswith("git diff ") and inp["packet_sha256"] == bhpacket.custody_digest(toy, "json-writer")
     sarifs = sorted((o.out / "json-writer").glob("review-*.sarif"))
-    assert len(sarifs) == 3  # the tests review, then the two reviews of the build
+    assert len(sarifs) == 4  # the criteria review, the tests review, then the two reviews of the build
     log = git(toy, "log", "--format=%s", "main").splitlines()
     merge = next(i for i, m in enumerate(log) if m.startswith("brick-harness: merge json-writer"))
     assert log.index("brick-harness: review json-writer") > merge  # newest first: recorded before the merge
@@ -260,7 +260,7 @@ def test_a_later_round_that_misses_never_undoes_the_met_build(toy, fake):
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["json-writer"] == "met"
     assert not (toy / "src" / "json_writer.py").exists()  # the met build is not on main
     assert planned_defect(toy) and "not_admitted" in [f["kind"] for r in res["phases"]["rounds"] for f in r["facts"]]
-    assert [j.get("job") for j in res["jobs"] if j.get("item") == "json-writer" and j.get("job") == "review"] == ["review", "review"]  # the tests review, then the build's
+    assert [j.get("job") for j in res["jobs"] if j.get("item") == "json-writer" and j.get("job") == "review"] == ["review", "review", "review"]  # the criteria's review, the tests', then the build's
 
 
 def test_a_measurer_miss_goes_back_with_only_the_missed_checks(toy, fake):

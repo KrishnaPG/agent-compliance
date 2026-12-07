@@ -89,7 +89,7 @@ def test_a_plan_an_older_release_left_unreviewed_passes_the_gate_whole_and_is_bu
     res = run(o.run(skip=["harvest"], only=["json-writer"]))
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"json-writer": "met"}, res["phases"]["rounds"]
     jobs = [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
-    assert jobs[:3] == ["red_run", "review", "builder"], jobs  # the old plan's tests, gated as they are: no author job
+    assert jobs[:4] == ["review", "red_run", "review", "builder"], jobs  # its criteria, then its tests, each gated as they are: no author job
     gate = [c for c in fake.calls() if c["agent"] == "harness-reviewer"][0]
     diff = json.loads(open(gate["stdin"].split("Input file (read it first; it names every other path): ")[1].split()[0]).read())["diff"]
     assert old[:12] not in diff  # reviewed from main, never as an empty diff over the old commit
@@ -101,13 +101,17 @@ GATE_FINDING = {"summary": LONG_WRONG + " -> assert the behaviour . prevent: tes
 
 
 def test_a_refused_version_stays_on_the_branch_and_the_next_run_resumes_from_its_findings(toy, fake):  # noqa: F811
-    """Draft pull request: a version the gate refused is kept, pushed and never built on; the next run's
-    author starts from it and its findings, so no run repeats a review of the same version."""
+    """Draft pull request: a version the gate refused is kept, pushed and never built on. Its stage spent its
+    budget, so the item waits for its owner's ruling (no run samples it again); with the ruling, the
+    author starts from the refused version, its findings and the ruling."""
     fake.spec(
         outputs={"harness-reviewer": {"findings": []}},
-        outputs_by_item={"harness-test-author": ACCEPT},
         files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
-        rounds_by_item={"harness-reviewer": {"json-writer": [{"output": {"findings": [GATE_FINDING]}}] * 2 + [{"output": {"findings": []}}]}},
+        rounds_by_item={
+            "harness-reviewer": {"json-writer": [{"output": {"findings": []}}] + [{"output": {"findings": [GATE_FINDING]}}] * 2 + [{"output": {"findings": []}}]},  # criteria admitted; the tests refused twice; then all admit
+            # each answer revises the file: an identical one is the same commit, and its review replays from the cache
+            "harness-test-author": {"json-writer": [{"output": {**ACCEPT["json-writer"], "test_code": ACCEPT["json-writer"]["test_code"] + f"\n# revision {n}\n"}} for n in range(4)]},
+        },
     )
     first = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
     assert {r["item"]: r["status"] for r in first["phases"]["rounds"]} == {"json-writer": "stuck"}
@@ -116,10 +120,211 @@ def test_a_refused_version_stays_on_the_branch_and_the_next_run_resumes_from_its
     assert not bhcore.admitted(toy, draft) and bhcore.refusal(msg) and "the spec line asks for the refusal itself" in bhcore.refusal(msg)[0]  # whole, past any prompt cap
     assert "Refused-by: bh-review " in msg and "Refused-by: bh-review unknown" not in msg  # names the review that refused it
     assert "builder" not in [j.get("role") for j in first["jobs"]]  # never built on
+    held = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert not [j for j in held["jobs"] if j.get("item") == "json-writer"]  # its budget is spent: it waits for its owner
+    (q,) = [q for q in first["owner_questions"] if q["summary"].startswith("json-writer: its tests")]
+    o = orch(toy)
+    bhcore.record_answer(o.cfg, q["id"], "test the behaviour, never the source text", "PLAN.md:5", ["unmet-after-rounds"], ["PLAN.md"], write=True)
+    commit_all(toy, "the owner's ruling")
     second = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
     assert {r["item"]: r["status"] for r in second["phases"]["rounds"]} == {"json-writer": "met"}
     jobs = [j.get("job") or j.get("role") or j.get("step") for j in second["jobs"] if j.get("item") == "json-writer"]
-    assert jobs[0] == "test_author", jobs  # straight to its author: the refused version is not reviewed again
+    assert "test_author" in jobs and jobs.index("test_author") < jobs.index("red_run"), jobs  # to its author: the refused version is not reviewed again
     found = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
     resumed = [i for i in found if i.get("task") == "test_author" and i.get("item") == "json-writer" and any("the spec line asks for the refusal itself" in str(f.get("error")) for f in i.get("feedback") or [])]
-    assert resumed and resumed[-1]["test_code"].strip() == git(toy, "show", f"{draft}:{TEST}").strip()  # from the refused version
+    assert any(i["test_code"].strip() == git(toy, "show", f"{draft}:{TEST}").strip() for i in resumed)  # from the refused version
+
+
+SPEC = "decisions/0001-python-stdlib.md"  # a passage json-writer's packet cites
+QUESTION = "which make does a hosted seller offer? Its terms hold none, and the check needs one"
+CITED = {**ACCEPT["json-writer"], "acceptance": [{**c, "traces_to": [f"{SPEC}:3"]} for c in ACCEPT["json-writer"]["acceptance"]]}  # criteria tracing to the cited passage
+GAP = {"spec_gaps": [{"passage": f"{SPEC}:3", "question": QUESTION}], "acceptance": CITED["acceptance"]}
+REFUSE = {"output": {"findings": [GATE_FINDING]}}
+
+
+def citing(toy):  # noqa: F811
+    """json-writer's packet citing a passage, as fr8x's packets cite their spec lines."""
+    o = orch(toy)
+    path = bhpacket.write_plan_packet(o.cfg, "json-writer")
+    pk = json.loads(path.read_text())
+    pk["constraints"]["decisions"] = [{"id": f"{SPEC}:3-3", "text": (toy / SPEC).read_text().splitlines()[2]}]
+    path.write_text(json.dumps(pk, indent=2) + "\n")
+    commit_all(toy, "brick-harness: packet json-writer")
+    return o
+
+
+def jobs(res):
+    return [j.get("job") or j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
+
+
+def test_a_requirement_no_test_can_verify_waits_for_its_owners_answer_which_reaches_its_author(toy, fake):  # noqa: F811
+    """Spec §0 G4 (decisions first; ISO/IEC/IEEE 29148): the owner grades the claim; the item waits, at no
+    cost, and the run goes on; bh-answer's answer joins the packet, so the author writes again with it."""
+    o = citing(toy)
+    fake.spec(
+        outputs={"harness-reviewer": {"findings": []}},
+        files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
+        rounds_by_item={"harness-test-author": {"json-writer": [{"output": GAP}, {"output": CITED}]}},
+    )
+    first = run(o.run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in first["phases"]["rounds"]} == {"json-writer": "waiting"}
+    assert jobs(first) == ["criteria"]  # stage 2 claims it upstream: nothing invented, reviewed or built
+    asked = [q for q in first["owner_questions"] if "which make" in q["summary"]]
+    assert len(asked) == 1 and asked[0]["evidence"][0]["file"] == SPEC, first["owner_questions"]
+    calls = len(fake.calls())
+    second = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert len(fake.calls()) == calls and not jobs(second)  # held for its answer: no agent job
+    bhcore.record_answer(o.cfg, asked[0]["id"], "approved makes only", f"{SPEC}:3", ["untestable-requirement"], ["decisions/"], write=True)
+    commit_all(toy, "the owner's answer")
+    third = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in third["phases"]["rounds"]} == {"json-writer": "met"}, third["phases"]["rounds"]
+    author = [i for i in (json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")) if i.get("task") == "test_author"]
+    assert any("approved makes only" in json.dumps(i["packet"]) for i in author)  # the answer reached its author
+
+
+def test_a_spec_gap_outside_the_items_passages_goes_back_to_its_author(toy, fake):  # noqa: F811
+    o = citing(toy)
+    outside = {**GAP, "spec_gaps": [{"passage": "PLAN.md:6", "question": QUESTION}]}
+    fake.spec(outputs={"harness-reviewer": {"findings": []}}, files={"harness-builder": {"src/json_writer.py": JSON_WRITER}}, rounds_by_item={"harness-test-author": {"json-writer": [{"output": outside}, {"output": CITED}]}})
+    res = run(o.run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"json-writer": "met"}
+    fed = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
+    assert any(f"cites no line of a passage json-writer's packet cites" in json.dumps(i.get("feedback")) for i in fed if i.get("task") == "criteria")  # stage 2's author gets it back
+    assert not [q for q in res["owner_questions"] if "which make" in q["summary"]]
+
+
+def test_each_stage_is_validated_before_the_next_and_each_defect_goes_back_to_its_own_author(toy, fake):  # noqa: F811
+    """Decision 0006 (the owner's cycle; the V-model): a criteria defect comes back to the criteria author
+    alone; no test is written before the criteria are admitted on main; a test writer's claim that a
+    criterion cannot be tested goes back to the criteria author, who decides."""
+    o = citing(toy)
+    stray = {**CITED, "acceptance": [{**c, "traces_to": ["PLAN.md:6"]} for c in CITED["acceptance"]]}  # traces to no cited passage
+    claim = {"test_code": CITED["test_code"], "criteria_defects": [{"criterion": "json-writer-AC1", "evidence": f"it contradicts {SPEC}:3"}]}
+    fake.spec(
+        outputs={"harness-reviewer": {"findings": []}},
+        files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
+        rounds_by_item={"harness-test-author": {"json-writer": [{"output": stray}, {"output": CITED}, {"output": claim}, {"output": CITED}, {"output": CITED}]}},
+    )
+    res = run(o.run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"json-writer": "met"}, " | ".join(jobs(res)) + " || " + " | ".join(f["kind"] + ":" + f["detail"][:200] for f in res["phases"]["rounds"][0]["facts"])
+    js = jobs(res)
+    assert js[:3] == ["criteria", "criteria", "review"], js  # the program's trace check sent round 1 back, with no review spent
+    assert js.index("test_author") > js.index("review")  # tests only after the criteria passed their gate
+    admitted = [m for m in git(toy, "log", "--format=%B%x1e", "main").split("\x1e") if m.strip().startswith("brick-harness: packet json-writer")]
+    assert admitted and bhcore.trailer(admitted[0], bhcore.REVIEWED) is not None  # stage 2's outcome, admitted on main
+    fed = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
+    crit = [i for i in fed if i.get("task") == "criteria" and i.get("feedback")]
+    tests = [i for i in fed if i.get("task") == "test_author" and i.get("feedback")]
+    assert any("traces to PLAN.md:6" in json.dumps(i["feedback"]) for i in crit)  # the criteria defect, to its author
+    assert any("cannot be tested as written" in json.dumps(i["feedback"]) for i in crit)  # the test writer's claim, upstream
+    assert not any("traces to" in json.dumps(i["feedback"]) for i in tests)  # never to the test writer
+
+
+def test_an_open_spec_question_on_its_passages_holds_an_item_at_stage_1(toy, fake):  # noqa: F811
+    """Stage 1 (decision 0006): an owner question the gaps reader raised on a line the item's packet cites
+    holds the item, with no agent job, until it is answered."""
+    o = citing(toy)
+    line = (toy / SPEC).read_text().splitlines()[2]
+    q = {"kind": "contradiction", "tag": "owner-decides", "summary": "the passage contradicts decision 0002", "evidence": [{"file": SPEC, "line": 3, "quote": line}]}
+    assert not o.write_gaps([q], "review").get("rejected")
+    fake.spec(outputs={"harness-reviewer": {"findings": []}}, outputs_by_item={"harness-test-author": {"json-writer": CITED}}, files={"harness-builder": {"src/json_writer.py": JSON_WRITER}})
+    held = run(o.run(skip=["harvest", "gaps"], only=["json-writer"]))
+    assert not jobs(held) and not fake.calls()
+    gid = next(g["id"] for g in bhcore._gaps_doc(o.cfg)["gaps"] if g.get("source") == "review")
+    bhcore.record_answer(o.cfg, gid, "the passage holds; 0002 is about isolation", f"{SPEC}:3", ["contradiction"], ["decisions/"], write=True)
+    commit_all(toy, "the owner's answer")
+    res = run(orch(toy).run(skip=["harvest", "gaps"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"json-writer": "met"}
+
+
+def test_admitted_tests_are_judged_again_against_criteria_that_changed_since(toy, fake):  # noqa: F811
+    """Each stage's outcome holds only for the upstream outcome it was validated against: when the owner's
+    ruling joins the packet, the admitted criteria and tests go through their gates again, as they are."""
+    o = citing(toy)
+    o.cfg.data["max_rounds"] = 1
+    fake.spec(outputs={"harness-reviewer": {"findings": []}}, outputs_by_item={"harness-test-author": {"json-writer": CITED}}, files={"harness-builder": {}})
+    first = run(o.run(skip=["harvest"], only=["json-writer"]))
+    assert bhcore.admitted(toy, bhcore.plan_commit(toy, "json-writer"))
+    (q,) = [q for q in first["owner_questions"] if q["summary"].startswith("json-writer: its build")]  # its builder rounds spent
+    bhcore.record_answer(o.cfg, q["id"], "approved makes only", f"{SPEC}:3", ["unmet-after-rounds"], ["decisions/"], write=True)
+    commit_all(toy, "the owner's ruling")
+    second = orch(toy)
+    second.cfg.data["max_rounds"] = 1
+    res = run(second.run(skip=["harvest"], only=["json-writer"]))
+    assert jobs(res)[:3] == ["review", "red_run", "review"], jobs(res)  # criteria, then tests, each re-judged as they are: no author job
+
+
+def test_a_stuck_item_holds_back_only_the_items_that_depend_on_it(toy, fake):  # noqa: F811
+    """No head-of-line blocking: csv-reader's criteria never pass their gate, and json-writer, which does not
+    depend on it, is still built in the same run; csv2json, which does, waits."""
+    refuse = {"output": {"findings": [{**GATE_FINDING, "where": "PLAN.md:5"}]}}
+    fake.spec(
+        outputs={"harness-reviewer": {"findings": []}},
+        outputs_by_item={"harness-test-author": ACCEPT},
+        files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
+        rounds_by_item={"harness-reviewer": {"csv-reader": [refuse, refuse]}},
+    )
+    res = run(orch(toy).run(skip=["harvest"]))
+    status = {r["item"]: r["status"] for r in res["phases"]["rounds"]}
+    assert status["csv-reader"] == "stuck" and status.get("json-writer") == "met", status
+    assert "csv2json" not in status  # it depends on the stuck item: not started
+
+
+def test_an_agent_job_that_keeps_failing_on_one_input_is_not_paid_for_again(toy, fake):  # noqa: F811
+    """A retry budget per input (SRE): past ``limits.job_attempts`` failures on the same input, the job is
+    not started again; the item is reported, and a changed input (or the record removed) starts it."""
+    fake.spec(fail=["harness-test-author"])
+    for _ in range(2):
+        run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    calls = len(fake.calls())
+    third = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert len(fake.calls()) == calls  # not started a third time
+    assert any("failed 2 times on the same input" in str(j.get("error")) for j in third["jobs"])
+
+
+def test_a_stage_that_spends_its_budget_holds_its_item_for_the_owners_ruling_which_starts_it_again(toy, fake):  # noqa: F811
+    """A dead-letter queue with an owner: the same input is never sampled again for another verdict; the
+    owner's ruling (bh-answer) joins the packet, so its author and reviewer act on it and the item goes on."""
+    refuse = {"output": {"findings": [{**GATE_FINDING, "where": "PLAN.md:5"}]}}
+    fake.spec(
+        outputs={"harness-reviewer": {"findings": []}},
+        outputs_by_item={"harness-test-author": ACCEPT},
+        files={"harness-builder": {"src/json_writer.py": JSON_WRITER}},
+        rounds_by_item={"harness-reviewer": {"json-writer": [refuse, {"output": {"findings": []}}]}},  # round 2's identical criteria replay round 1's review
+    )
+    o = orch(toy)
+    first = run(o.run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in first["phases"]["rounds"]} == {"json-writer": "stuck"}
+    (q,) = [q for q in first["owner_questions"] if q["summary"].startswith("json-writer: its criteria")]
+    assert "the spec line asks for the refusal itself" in q["summary"] and "bh-answer" in q["summary"]
+    calls = len(fake.calls())
+    run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert len(fake.calls()) == calls  # held for the ruling: not one agent job, nothing sampled again
+    bhcore.record_answer(o.cfg, q["id"], "AC1 is right as the plan states it", "PLAN.md:5", ["unmet-after-rounds"], ["PLAN.md"], write=True)
+    commit_all(toy, "the owner's ruling")
+    third = run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert {r["item"]: r["status"] for r in third["phases"]["rounds"]} == {"json-writer": "met"}
+    fed = [json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")]
+    assert any("AC1 is right as the plan states it" in json.dumps(i.get("packet")) for i in fed if i.get("task") == "criteria")  # the ruling reached its author
+
+
+def test_a_changed_model_is_a_new_input_and_a_failure_with_no_answer_never_spends_the_retry_budget(toy, fake):  # noqa: F811
+    """Hermetic cache keys (the model the project picks for a phase is part of the input); and an agent
+    job that never answered (its CLI did not start) is infrastructure's failure, never counted."""
+    o = orch(toy)
+    o.claude = "/nonexistent/claude"
+    for _ in range(3):
+        o2 = orch(toy)
+        o2.claude = "/nonexistent/claude"
+        res = run(o2.run(skip=["harvest"], only=["json-writer"]))
+    assert not any("failed 2 times" in str(j.get("error")) for j in res["jobs"])  # still started: no answer, no count
+    fake.spec(fail=["harness-test-author"])
+    for _ in range(2):
+        run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    calls = len(fake.calls())
+    run(orch(toy).run(skip=["harvest"], only=["json-writer"]))
+    assert len(fake.calls()) == calls  # two answered failures on this input: not paid for again
+    o3 = orch(toy)
+    o3.cfg.data["models"] = {"test_author": "another"}
+    run(o3.run(skip=["harvest"], only=["json-writer"]))
+    assert len(fake.calls()) == calls + 1  # another model is another input

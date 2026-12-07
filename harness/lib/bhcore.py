@@ -152,7 +152,7 @@ class InputError(HarnessError):
 # Output limits (config ``limits``): they bound what is printed per call, never
 # what is measured.
 SUMMARY_CAP = 25  # rows a printed summary or a report lists; the full data is in the state dict
-LIMIT_DEFAULTS = {"packet_rules": 15, "tracker_read": 200, "known_issues": 100, "review_rounds": 1, "test_corrections": 1, "gate_rounds": 2}
+LIMIT_DEFAULTS = {"packet_rules": 15, "tracker_read": 200, "known_issues": 100, "review_rounds": 1, "test_corrections": 1, "gate_rounds": 2, "job_attempts": 2}
 
 
 # ---------------------------------------------------------------- schema validation
@@ -2630,11 +2630,15 @@ def commit_harness(
 
 def commit_on_ref(top: Path, ref: str | None, parent: str, files: dict[str, str | None], message: str) -> str:
     """A commit of ``files`` (repository-relative path -> text) on ``parent``, set as ``ref`` when one is
-    named (a candidate the caller only measures needs none: its id is enough), made in a
+    named (a candidate the caller only measures needs none: its id is enough, and the same content
+    gives the same id), made in a
     private index (``GIT_INDEX_FILE``): the working tree, the index and HEAD stay as they are. The
     item's plan commit is made this way, so its acceptance tests are on the item's branch only."""
     with tempfile.TemporaryDirectory() as d:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
+        if ref is None:  # a candidate: content-addressed (its parent's date), so the same work is the same commit and its review a cache hit
+            when = _git(top, "show", "-s", "--format=%cI", parent)
+            env |= {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
 
         def g(*a: str, stdin: str | None = None) -> str:
             p = subprocess.run([*git_argv(top), *a], input=stdin, capture_output=True, text=True, env=env)
@@ -3044,9 +3048,7 @@ def plan_message(item: str, packet: str, note: str = "", reviewed: str = "", ref
 
 def refusal(message: str) -> list[str] | None:
     """The gate's findings on a refused version (``plan_message``), or None when it was not refused."""
-    if trailer(message, REFUSED) is None:
-        return None
-    return [ln[2:] for ln in message.split("\n") if ln.startswith("- ")]
+    return [ln[2:] for ln in message.split("\n") if ln.startswith("- ")] if trailer(message, REFUSED) is not None else None
 
 
 def is_plan(item: str, message: str) -> bool:
@@ -4366,6 +4368,7 @@ STUCK_REASONS = {
     "not-attempted": "the item was never built or measured (dependencies not met or rounds ran out)",
     "budget": "the run ended on its token budget (config budgets) before the item was rebuilt",
     "oscillating": "a target of the item went met to unmet after another item's change, twice",
+    "waiting": "the item waits for its owner's answer to its questions (owner_questions; answer with bh-answer)",
 }
 
 
@@ -4766,6 +4769,26 @@ def _gaps_doc(cfg: Config) -> dict[str, Any]:
         return {"writer": "brick-harness gaps", "gaps": []}
     doc: dict[str, Any] = load_json(p, "gaps")
     return doc
+
+
+ITEM_QUESTIONS = ("untestable-requirement", "unmet-after-rounds")  # an owner question about one item, which it holds
+
+
+def asked_of_owner(cfg: Config, cited: dict[str, list[tuple[str, int, int]]] | None = None) -> dict[str, list[str]]:
+    """Items stage 1 holds (decision 0006: the spec is validated before the criteria): an unanswered owner
+    question that ``blocks`` them, or that cites a line of a passage their packet cites (``cited``: item ->
+    ``(file, first line, last line)``), whoever raised it (the gaps reader, a criteria author). No agent job
+    runs on them before the answer, recorded with bh-answer (ATDD: an example nobody can write goes back to
+    the product owner)."""
+    held: dict[str, list[str]] = {}
+    for g in apply_learning(_gaps_doc(cfg)["gaps"], load_decisions(cfg), overlay_rules(cfg))[0]:
+        if not _is_question(g):
+            continue
+        mine = set(g.get("blocks", [])) if g.get("kind") in ITEM_QUESTIONS else set()
+        mine |= {i for i, rs in (cited or {}).items() for e in g.get("evidence", []) for f, a, z in rs if e.get("file") == f and a <= int(e.get("line", 0)) <= z}
+        for i in mine:
+            held.setdefault(i, []).append(g["id"])
+    return held
 
 
 def _as_finding(g: dict[str, Any]) -> dict[str, Any]:
@@ -5213,6 +5236,10 @@ def apply_learning(
     for g in gaps:
         if not _is_question(g):
             kept.append(g)
+            continue
+        if g.get("kind") in ITEM_QUESTIONS and g.get("blocks"):  # about one item: only its own answer answers it
+            mine = next((d for d in decs if d.get("gap") == g.get("id")), None)
+            (learn["answered"].append({"gap": g, "answered_by": mine["id"], "date": mine.get("date")}) if mine else kept.append(g))
             continue
         cover = _covering(decs, rules, g)
         cite = g.get("answered_by")

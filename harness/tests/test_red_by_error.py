@@ -15,7 +15,7 @@ def test_a_test_that_errors_on_main_goes_back_to_the_test_author(toy, fake):  # 
     fake.spec(outputs_by_item={"harness-test-author": {**ACCEPT, "json-writer": ERRORS}})
     res = run(orch(toy).run(skip=["harvest"]))
     jw = [j.get("role") or j.get("step") for j in res["jobs"] if j.get("item") == "json-writer"]
-    assert jw[:4] == ["test_author", "red_run", "test_author", "red_run"]
+    assert jw[:6] == ["criteria", "reviewer", "test_author", "red_run", "test_author", "red_run"]  # its criteria admitted first (decision 0006)
     assert "builder" not in jw  # nothing is built on tests that are not red by an assertion
     rnd = next(r for r in res["phases"]["rounds"] if r["item"] == "json-writer")
     kinds = {f["kind"] for f in rnd["facts"]}

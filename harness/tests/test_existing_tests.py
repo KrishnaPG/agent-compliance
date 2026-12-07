@@ -31,7 +31,7 @@ def spec(fake, author, builder):  # noqa: F811
         rounds_by_item={
             "harness-test-author": {
                 "csv-reader": [{"output": ACCEPT["csv-reader"]}],
-                "json-writer": author,
+                "json-writer": [{"output": {"acceptance": ACCEPT["json-writer"]["acceptance"]}}, *author],  # stage 2's criteria first (decision 0006)
                 "csv2json": [{"output": ACCEPT["csv2json"]}],
             },
             "harness-builder": {"json-writer": builder},

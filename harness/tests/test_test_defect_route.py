@@ -10,6 +10,7 @@ program runs the test alone, and json-writer's author corrects it.
 
 import json
 
+import bhcore  # noqa: E402
 from test_bhorch import ACCEPT, fake, orch, run  # noqa: F401  (fake is a fixture)
 from test_existing_tests import guard_only_scripts
 from test_toy import ROOT, commit_all, git
@@ -53,6 +54,10 @@ LEAKY_ID = "tests/acceptance/test_json_writer.py::test_json_writer_AC1_counts_wr
 OWN_ID = "tests/acceptance/test_csv2json.py::test_csv2json_AC1_indents"
 
 
+def crit(item):  # stage 2's answer: the item's criteria (decision 0006)
+    return {"output": {"acceptance": ACCEPT[item]["acceptance"]}}
+
+
 def answer(item, code, verdict="correct"):
     decision = {"verdict": verdict, "passage": "PLAN.md:5", "reason": "as the spec says"}
     return {"output": {"acceptance": ACCEPT[item]["acceptance"], "test_code": code, "decision": decision}}
@@ -63,8 +68,8 @@ def spec(fake, json_writer_tests, csv2json_rounds):  # noqa: F811
         rounds_by_item={
             "harness-test-author": {
                 "csv-reader": [{"output": ACCEPT["csv-reader"]}],
-                "json-writer": [answer("json-writer", c) for c in json_writer_tests],
-                "csv2json": [answer("csv2json", PRETTY)],
+                "json-writer": [crit("json-writer"), *(answer("json-writer", c) for c in json_writer_tests)],
+                "csv2json": [crit("csv2json"), answer("csv2json", PRETTY)],
             },
             "harness-builder": {
                 "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
@@ -92,7 +97,7 @@ def test_a_confirmed_test_defect_goes_to_its_author_and_the_item_ends_met(toy, f
     res = run(orch(toy).run(skip=["harvest"]))
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]} == {"csv-reader": "met", "json-writer": "met", "csv2json": "met"}
     c2j = roles(res, "csv2json")
-    assert c2j[:8] == ["test_author", "red_run", "reviewer", "builder", "measurer", "red_run", "reviewer", "test_defect"]
+    assert c2j[:10] == ["criteria", "reviewer", "test_author", "red_run", "reviewer", "builder", "measurer", "red_run", "reviewer", "test_defect"]
     assert c2j.count("builder") == 2 and c2j[-1] == "merge"  # rebuilt on the corrected tests, then merged
     fixes = [i for i in inputs(toy, "json-writer") if i.get("feedback")]
     assert len(fixes) == 1 and "passes alone and fails in the suite" in json.dumps(fixes[0]["feedback"])
@@ -112,8 +117,8 @@ def test_a_false_test_defect_claim_is_refused_by_its_author_and_costs_its_round(
         rounds_by_item={
             "harness-test-author": {
                 "csv-reader": [{"output": ACCEPT["csv-reader"]}],
-                "json-writer": [answer("json-writer", OWNED)],
-                "csv2json": [answer("csv2json", PRETTY), answer("csv2json", PRETTY, "keep")],  # the author keeps it
+                "json-writer": [crit("json-writer"), answer("json-writer", OWNED)],
+                "csv2json": [crit("csv2json"), answer("csv2json", PRETTY), answer("csv2json", PRETTY, "keep")],  # the author keeps it
             },
             "harness-builder": {
                 "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
@@ -125,7 +130,7 @@ def test_a_false_test_defect_claim_is_refused_by_its_author_and_costs_its_round(
     rnd = next(r for r in res["phases"]["rounds"] if r["item"] == "csv2json")
     assert rnd["status"] == "met"
     c2j = roles(res, "csv2json")
-    assert c2j[:5] == ["test_author", "red_run", "reviewer", "builder", "measurer"] and c2j.count("test_author") == 2  # the claim went to its author
+    assert c2j[:7] == ["criteria", "reviewer", "test_author", "red_run", "reviewer", "builder", "measurer"] and c2j.count("test_author") == 2  # the claim went to its author
     report = (toy / ".brick-harness" / "run-report.txt").read_text()
     assert f"test_defect_refused: csv2json: {OWN_ID}" in report  # the claimed test named by its file (one resolver)
     rounds = [j["round"] for j in res["jobs"] if j.get("role") == "builder" and j.get("item") == "csv2json"]
@@ -141,6 +146,8 @@ def test_an_item_red_on_branch_is_finished_before_a_stale_item_is_rebuilt(toy, f
     first.cfg.data["max_rounds"] = 1
     res = run(first.run(skip=["harvest"]))
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "unmet"
+    (q,) = [q for q in res["owner_questions"] if q["summary"].startswith("csv2json: its build")]  # its rounds spent: its owner rules
+    bhcore.record_answer(first.cfg, q["id"], "one more builder round", "PLAN.md:7", ["unmet-after-rounds"], ["PLAN.md"], write=True)
     (toy / "src" / "json_writer.py").write_text(WRITER + "# a hand edit\n")
     conf = toy / ".brick-harness" / "config.json"
     data = json.loads(conf.read_text())  # each item measured by the whole suite, as a project's own recipe runs it
@@ -164,8 +171,8 @@ def unpassable_spec(fake, csv2json_tests, first_build):  # noqa: F811
         rounds_by_item={
             "harness-test-author": {
                 "csv-reader": [{"output": ACCEPT["csv-reader"]}],
-                "json-writer": [answer("json-writer", OWNED)],
-                "csv2json": [answer("csv2json", c, "correct" if k and c != csv2json_tests[k - 1] else "keep") for k, c in enumerate(csv2json_tests)],
+                "json-writer": [crit("json-writer"), answer("json-writer", OWNED)],
+                "csv2json": [crit("csv2json"), *(answer("csv2json", c, "correct" if k and c != csv2json_tests[k - 1] else "keep") for k, c in enumerate(csv2json_tests))],
             },
             "harness-builder": {
                 "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
@@ -195,3 +202,31 @@ def test_a_test_its_author_keeps_is_refused_and_the_round_is_spent(toy, fake):  
     rounds = [j["round"] for j in res["jobs"] if j.get("role") == "builder" and j.get("item") == "csv2json"]
     assert rounds == [1, 2]  # the refused claim spent round 1; round 2 built it
     assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"
+
+
+def test_a_claim_chains_upstream_stage_by_stage_and_each_author_decides_its_own(toy, fake):  # noqa: F811
+    """Decision 0006: the builder claims a test (stage 4 -> 3); its writer finds the criterion itself is
+    at fault and claims it (3 -> 2); the criteria author keeps it, and that decision comes back to the
+    writer, who then decides the builder's claim. No program decides any claim."""
+    claim = {"test_defects": [{"test": OWN_ID, "kind": "unpassable", "evidence": "indent=1 cannot print one line"}]}
+    upstream = {"output": {"test_code": PRETTY, "criteria_defects": [{"criterion": "csv2json-AC1", "evidence": "PLAN.md:7 asks for no indent at all"}]}}
+    fake.spec(
+        rounds_by_item={
+            "harness-test-author": {
+                "csv-reader": [{"output": ACCEPT["csv-reader"]}],
+                "json-writer": [crit("json-writer"), answer("json-writer", OWNED)],
+                "csv2json": [crit("csv2json"), answer("csv2json", PRETTY), upstream, crit("csv2json"), answer("csv2json", PRETTY, "keep")],
+            },
+            "harness-builder": {
+                "json-writer": [{"files": {"src/json_writer.py": WRITER}}],
+                "csv2json": [{"files": {}, "output": claim}, {"files": {"src/csv2json.py": CSV2JSON}}],
+            },
+        }
+    )
+    res = run(orch(toy).run(skip=["harvest"]))
+    assert {r["item"]: r["status"] for r in res["phases"]["rounds"]}["csv2json"] == "met"
+    crit_in = [i for i in (json.loads(f.read_text()) for f in (toy / ".brick-harness" / "out" / "jobs").glob("*.input.json")) if i.get("task") == "criteria" and i.get("item") == "csv2json" and i.get("feedback")]
+    assert crit_in and "cannot be tested as written" in json.dumps(crit_in[0]["feedback"])  # 3 -> 2, to the criteria's author
+    assert any("its author kept it as written" in json.dumps(i.get("feedback")) for i in inputs(toy, "csv2json"))  # 2's decision, back to 3
+    report = (toy / ".brick-harness" / "run-report.txt").read_text()
+    assert f"test_defect_refused: csv2json: {OWN_ID}" in report  # 3 decided the builder's claim: kept

@@ -255,7 +255,10 @@
               },
               "kind": {
                 "type": "string",
-                "enum": ["isolation", "unpassable"],
+                "enum": [
+                  "isolation",
+                  "unpassable"
+                ],
                 "description": "isolation (default): it passes alone and fails in the suite, which the program checks by running it alone; unpassable: no build that meets its criterion can pass it, which its author decides"
               }
             }
@@ -266,42 +269,77 @@
     "test_author": {
       "type": "object",
       "required": [
-        "acceptance",
         "test_code"
       ],
       "properties": {
-        "acceptance": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/criterion"
-          }
-        },
         "test_code": {
           "type": "string",
-          "minLength": 1,
-          "description": "the complete acceptance test file in the project's own framework; the program writes it at verifier.acceptance_paths[0]"
+          "description": "stage 3 (decision 0006): the complete test file for the admitted criteria, in the project's own framework; the program writes it at verifier.acceptance_paths[0]",
+          "minLength": 1
         },
         "decision": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["verdict", "passage", "reason"],
+          "required": [
+            "verdict",
+            "passage",
+            "reason"
+          ],
           "description": "on a builder's claim: the author's decision and its ground in the spec, returned to the builder whole",
           "properties": {
-            "verdict": {"enum": ["keep", "correct"]},
-            "passage": {"type": "string", "minLength": 1, "description": "the spec passage (file:line) the decision rests on"},
-            "reason": {"type": "string", "minLength": 1, "description": "what the passage requires, and why the test does or does not check it"}
+            "verdict": {
+              "enum": [
+                "keep",
+                "correct"
+              ]
+            },
+            "passage": {
+              "type": "string",
+              "minLength": 1,
+              "description": "the spec passage (file:line) the decision rests on"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "what the passage requires, and why the test does or does not check it"
+            }
+          }
+        },
+        "criteria_defects": {
+          "type": "array",
+          "minItems": 1,
+          "description": "an admitted criterion no test can check as written (it contradicts its passage or another criterion, or is not verifiable): claimed upstream to the criteria author, who decides",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "criterion",
+              "evidence"
+            ],
+            "properties": {
+              "criterion": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence": {
+                "type": "string",
+                "minLength": 1,
+                "description": "what the criterion asks, and the passage or criterion it contradicts (file:line)"
+              }
+            }
           }
         }
       }
     },
-    "regression_row": {
-      "$ref": "#/$defs/test_author"
-    },
     "judge": {
       "type": "object",
       "description": "bh decide: a fresh agent's judgement of a decision record's options (field names: docs/atdd/fields.yaml, command decide).",
-      "required": ["options", "recommended", "objections", "falsifying_calls"],
+      "required": [
+        "options",
+        "recommended",
+        "objections",
+        "falsifying_calls"
+      ],
       "additionalProperties": false,
       "properties": {
         "options": {
@@ -309,26 +347,104 @@
           "minItems": 1,
           "items": {
             "type": "object",
-            "required": ["id", "targets", "rules"],
+            "required": [
+              "id",
+              "targets",
+              "rules"
+            ],
             "additionalProperties": false,
             "properties": {
-              "id": {"type": "string"},
-              "targets": {"type": "array", "items": {"type": "string"}},
+              "id": {
+                "type": "string"
+              },
+              "targets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "rules": {
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "required": ["id", "verdict"],
+                  "required": [
+                    "id",
+                    "verdict"
+                  ],
                   "additionalProperties": false,
-                  "properties": {"id": {"type": "string"}, "verdict": {"enum": ["pass", "fail", "unknown"]}}
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "verdict": {
+                      "enum": [
+                        "pass",
+                        "fail",
+                        "unknown"
+                      ]
+                    }
+                  }
                 }
               }
             }
           }
         },
-        "recommended": {"type": "string"},
-        "objections": {"type": "array", "items": {"type": "string"}},
-        "falsifying_calls": {"type": "array", "items": {"type": "string"}}
+        "recommended": {
+          "type": "string"
+        },
+        "objections": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "falsifying_calls": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "criteria": {
+      "type": "object",
+      "required": [
+        "acceptance"
+      ],
+      "properties": {
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/criterion"
+          },
+          "description": "stage 2 (decision 0006): one criterion per checkable requirement of the cited passages, each tracing to one"
+        },
+        "spec_gaps": {
+          "type": "array",
+          "minItems": 1,
+          "description": "requirements of the cited passages no test can verify without a decision only the owner makes (ISO/IEC/IEEE 29148; INVEST's Testable): each becomes an owner question and the item waits for its answer",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "passage",
+              "question"
+            ],
+            "properties": {
+              "passage": {
+                "type": "string",
+                "pattern": "^[^:]+:[0-9]+$",
+                "description": "the cited passage's file:line"
+              },
+              "question": {
+                "type": "string",
+                "minLength": 1,
+                "description": "what the owner must decide, and what the documents and code hold today"
+              }
+            }
+          }
+        }
       }
     }
   }

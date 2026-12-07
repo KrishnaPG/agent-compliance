@@ -410,6 +410,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Rounds of one run in which the test author answers the gate's findings on the item's tests (default 2); a refused version stays on the item's branch with its findings, and the next run resumes from it (decision 0005)."
+        },
+        "job_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Attempts an agent job gets on one input (SRE retry budget); past them it is not started again before its input changes (default 2)."
         }
       }
     },

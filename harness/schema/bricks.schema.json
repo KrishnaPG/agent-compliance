@@ -69,7 +69,7 @@
               "measurer",
               "person"
             ],
-            "description": "defect items only: who found the defect; that agent writes its regression row unless it is the builder."
+            "description": "defect items only: who found the defect; its evidence, in the packet, is the criteria author's input (decision 0006)."
           },
           "features": {
             "type": "array",
