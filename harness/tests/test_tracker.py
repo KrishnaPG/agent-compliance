@@ -494,6 +494,7 @@ def admit_setup(toy, tmp_path, n=3, horizon=None):
 
 def test_admission_takes_ready_leaves_in_order_up_to_the_room_and_claims_first(toy, tmp_path):
     s, goal, refs = admit_setup(toy, tmp_path, n=4)  # toy has 3 items not met: room is 2
+    s.put(refs[0], body="Spec PLAN.md:5-7 governs, and features.md:2; code src/csv_reader.py:3 and gone.md:1 are no passages; PLAN.md:5-7 again.")
     dry = cli("bh-admit", toy)[1]
     assert (
         dry["room"] == 2 and [a["ref"] for a in dry["admit"]] == refs[:2] and dry["admitted"] == []
@@ -509,6 +510,8 @@ def test_admission_takes_ready_leaves_in_order_up_to_the_room_and_claims_first(t
     )
     assert new[0]["id"] == bt.item_id(bt.load_adapter(cfg_of(toy)), refs[0])
     assert [r for r in refs if s.db[r]["assignee"] == "me"] == refs[:2]
+    assert new[0]["context"] == [{"path": "PLAN.md", "lines": "5-7"}, {"path": "features.md", "lines": "2-2"}]  # the passages its issue cites
+    assert "context" not in new[1]  # an issue that cites none: none invented
     # a repeat takes nothing more: the room is used and the ids exist
     again = cli("bh-admit", toy, "--write")[1]
     assert again["admitted"] == [] and again["room"] == 0 and again["stalled"]["horizon"] == 5

@@ -467,6 +467,20 @@ def _breaks(cfg: Config, body: str | None) -> list[str]:
     return [r for r in bhintake.rules_of_body(body) if r in house]
 
 
+PASSAGE = re.compile(r"(?<![\w/.-])([\w./-]+\.md):(\d+)(?:-(\d+))?")  # a document line cited as path:line or path:a-b
+
+
+def _passages(cfg: Config, body: str | None) -> list[dict[str, str]]:
+    """The document passages an issue's body cites (``path.md:line`` or ``:a-b``, files that exist), as
+    the item's ``context``: an admitted issue traces to the requirement it names (ISO/IEC/IEEE 29148
+    backward traceability), so its packet cites what its criteria trace to."""
+    seen: dict[tuple[str, str], None] = {}
+    for path, a, b in PASSAGE.findall(body or ""):
+        if (cfg.dir / path).is_file():
+            seen.setdefault((path, f"{a}-{b or a}"), None)
+    return [{"path": f, "lines": ln} for f, ln in seen]
+
+
 def _issue_no(ref: str) -> int | str:
     """A tracker parent as the plan's ``parent``: its issue number when it is one, else its ref."""
     return int(ref) if str(ref).isdigit() else str(ref)
@@ -585,6 +599,7 @@ def admit(cfg: Config, write: bool = False, tr: Tracker | None = None) -> dict[s
             defect = e.get("type") == "defect" and e.get("parent")  # a defect intake issue under its slice
             taken.append(
                 {"id": a["id"], "job": e["title"], "kind": "change", "refs": [e["ref"]]}
+                | ({"context": cited} if (cited := _passages(cfg, e.get("body"))) else {})
                 | (
                     {"kind": "defect", "parent": _issue_no(e["parent"]), "found_by": "person", "evidence": [e["ref"]]}
                     | ({"breaks": broke} if (broke := _breaks(cfg, e.get("body"))) else {})
